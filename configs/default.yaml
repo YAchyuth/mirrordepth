@@ -29,6 +29,7 @@ loss:
   w_mask_head: 0.2  # only used when model.aux_mask_head is true
 
 train:
+  signal: pseudo  # pseudo (E1) | gt (E2) | both (E3/E4)
   optimizer: adamw
   lr: 1.0e-4
   weight_decay: 0.01

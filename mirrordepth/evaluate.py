@@ -13,7 +13,6 @@ from PIL import Image
 
 from mirrordepth.config import REPO_ROOT, Config, seed_everything
 from mirrordepth.models import infer_disparity, load_processor, load_teacher
-from mirrordepth.utils import is_stamped, write_stamp
 
 logger = logging.getLogger("mirrordepth")
 
@@ -197,11 +196,18 @@ def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, dev
 
 
 def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, fill_fn, force: bool) -> dict:
+    # Deliberately not using utils.is_stamped/write_stamp's DONE.json here: for a trained
+    # experiment, train.py already writes runs/<exp>/DONE.json for ITS OWN stamp, and reusing
+    # that file for evaluation's stamp too would make this step wrongly see training's stamp
+    # and skip itself. The config hash is embedded in metrics.json instead.
     out_dir = RUNS_DIR / exp_name
-    if not force and is_stamped(out_dir, cfg.hash()):
-        logger.info("%s already evaluated, skipping (use --force baselines to rerun)", exp_name)
-        with open(out_dir / "metrics.json") as f:
-            return json.load(f)
+    metrics_path = out_dir / "metrics.json"
+    if not force and metrics_path.exists():
+        with open(metrics_path) as f:
+            cached = json.load(f)
+        if cached.get("_config_hash") == cfg.hash():
+            logger.info("%s already evaluated, skipping (use --force to rerun)", exp_name)
+            return cached
 
     all_rows = []
     metrics = {}
@@ -222,10 +228,10 @@ def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, f
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(all_rows)
-    with open(out_dir / "metrics.json", "w") as f:
+    metrics["_config_hash"] = cfg.hash()
+    with open(metrics_path, "w") as f:
         json.dump(metrics, f, indent=2)
 
-    write_stamp(out_dir, cfg.hash())
     return metrics
 
 
