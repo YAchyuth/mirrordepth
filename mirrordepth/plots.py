@@ -1,1 +1,491 @@
-"""TODO: shared plotting functions used by both the report stage and notebooks/figures.ipynb (see PLAN.md section 7.1)."""
+"""PLAN.md section 7.1: every figure for the README and notebooks/figures.ipynb lives here.
+Both the notebook and `python -m mirrordepth report` call these same functions.
+"""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import matplotlib
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.patches import FancyArrow, FancyBboxPatch
+from PIL import Image
+
+from mirrordepth.config import REPO_ROOT
+
+PROCESSED_DIR = REPO_ROOT / "data" / "processed"
+RUNS_DIR = REPO_ROOT / "runs"
+FIGURES_DIR = REPO_ROOT / "results" / "figures"
+
+# One colorblind-safe color per method, consistent across every figure.
+METHOD_COLORS = {
+    "B0": "#7f7f7f", "B1": "#1f77b4", "B2": "#7ebeea",
+    "E1": "#ff7f0e", "E2": "#2ca02c", "E3": "#9467bd", "E4": "#d62728",
+}
+_FALLBACK_COLORS = ["#8c564b", "#e377c2", "#17becf", "#bcbd22", "#aec7e8", "#ffbb78"]
+
+
+def method_color(name: str) -> str:
+    if name in METHOD_COLORS:
+        return METHOD_COLORS[name]
+    idx = abs(hash(name)) % len(_FALLBACK_COLORS)
+    return _FALLBACK_COLORS[idx]
+
+
+DEPTH_CMAP = "Spectral_r"
+ERROR_CMAP = "magma"
+ERROR_VMAX = 1.0  # fixed range across all error-map figures (AbsRel-like relative error)
+FONT_SIZE = 11
+
+
+def _setup_style():
+    plt.rcParams.update({
+        "font.size": FONT_SIZE,
+        "axes.titlesize": FONT_SIZE,
+        "axes.labelsize": FONT_SIZE,
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+        "savefig.facecolor": "white",
+        "axes.grid": False,
+    })
+
+
+_setup_style()
+
+
+def _save(fig, name: str):
+    if not fig.get_constrained_layout():
+        fig.tight_layout()
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    fig.savefig(FIGURES_DIR / f"{name}.png", dpi=200, bbox_inches="tight")
+    fig.savefig(FIGURES_DIR / f"{name}.pdf", bbox_inches="tight")
+
+
+def _load_rgb(dataset: str, split: str, sid: str) -> np.ndarray:
+    return np.array(Image.open(PROCESSED_DIR / dataset / split / "rgb" / f"{sid}.png").convert("RGB"))
+
+
+def _load_mask(dataset: str, split: str, sid: str) -> np.ndarray:
+    return np.array(Image.open(PROCESSED_DIR / dataset / split / "mask" / f"{sid}.png")) > 0
+
+
+def _load_gt_depth(dataset: str, split: str, sid: str) -> np.ndarray:
+    return np.load(PROCESSED_DIR / dataset / split / "depth" / f"{sid}.npz")["depth"]
+
+
+def _load_pred_depth(exp: str, dataset: str, sid: str) -> np.ndarray | None:
+    p = RUNS_DIR / exp / "preds" / f"{dataset}_{sid}.npz"
+    if not p.exists():
+        return None
+    return np.load(p)["depth"].astype(np.float32)
+
+
+def _contour_mask(ax, mask: np.ndarray):
+    if mask.any():
+        ax.contour(mask, levels=[0.5], colors="white", linewidths=1.2)
+
+
+def load_metrics(exp: str) -> dict:
+    with open(RUNS_DIR / exp / "metrics.json") as f:
+        return json.load(f)
+
+
+def load_metrics_per_image(exp: str) -> list[dict]:
+    with open(RUNS_DIR / exp / "metrics_per_image.csv") as f:
+        return list(csv.DictReader(f))
+
+
+def load_history(exp: str) -> list[dict]:
+    path = RUNS_DIR / exp / "history.csv"
+    if not path.exists():
+        return []
+    with open(path) as f:
+        return list(csv.DictReader(f))
+
+
+def _pick_mirror3d_test_samples(n: int) -> list[str]:
+    """Picks the n test images with the largest mirror_pixel_fraction (a transparent,
+    non-cherry-picked-by-outcome criterion: clearer mirrors make clearer figures)."""
+    rows = load_metrics_per_image("B0")
+    rows = [r for r in rows if r["dataset"] == "mirror3d_nyu"]
+    rows.sort(key=lambda r: float(r["mirror_pixel_fraction"]), reverse=True)
+    return [r["sample_id"] for r in rows[:n]]
+
+
+def fig_teaser(best_exp: str = "e2"):
+    """1. Teaser: 3 test images x (rgb, DAv2 zero-shot, our best model)."""
+    sids = _pick_mirror3d_test_samples(3)
+    fig, axes = plt.subplots(3, len(sids), figsize=(3.2 * len(sids), 9.6), constrained_layout=True)
+
+    for col, sid in enumerate(sids):
+        rgb = _load_rgb("mirror3d_nyu", "test", sid)
+        mask = _load_mask("mirror3d_nyu", "test", sid)
+        axes[0, col].imshow(rgb)
+        _contour_mask(axes[0, col], mask)
+        axes[0, col].set_title(sid, fontsize=FONT_SIZE)
+
+    for row, (exp, label) in enumerate([("B0", "DAv2 zero-shot"), (best_exp, "our best model")], start=1):
+        preds = [_load_pred_depth(exp, "mirror3d_nyu", sid) for sid in sids]
+        vmin = min(p.min() for p in preds)
+        vmax = max(p.max() for p in preds)
+        for col, (sid, pred) in enumerate(zip(sids, preds)):
+            im = axes[row, col].imshow(pred, cmap=DEPTH_CMAP, vmin=vmin, vmax=vmax)
+            _contour_mask(axes[row, col], _load_mask("mirror3d_nyu", "test", sid))
+            if col == 0:
+                axes[row, col].set_ylabel(label, fontsize=FONT_SIZE)
+        fig.colorbar(im, ax=axes[row, :].tolist(), shrink=0.7, label="depth (m)", pad=0.01)
+
+    for ax in axes.flat:
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.suptitle("Zero-shot depth is fooled by the mirror's reflection; our model is not")
+    _save(fig, "teaser")
+    plt.close(fig)
+
+
+def fig_method_overview():
+    """2. Method overview: training (image+mask -> color fills -> frozen teacher -> median ->
+    pseudo-label -> LoRA student) vs test (image -> student -> depth, no mask needed)."""
+    fig, ax = plt.subplots(figsize=(11, 6))
+    ax.set_xlim(0, 11)
+    ax.set_ylim(0, 6)
+    ax.axis("off")
+
+    def box(x, y, w, h, text, color="#f0f0f0"):
+        ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.08",
+                                     linewidth=1.2, edgecolor="black", facecolor=color))
+        ax.text(x + w / 2, y + h / 2, text, ha="center", va="center", fontsize=FONT_SIZE - 1, wrap=True)
+
+    def arrow(x0, y0, x1, y1):
+        ax.annotate("", xy=(x1, y1), xytext=(x0, y0),
+                     arrowprops=dict(arrowstyle="->", lw=1.4, color="black"))
+
+    ax.text(0.1, 5.6, "Training", fontsize=FONT_SIZE + 1, fontweight="bold")
+    boxes_train = [
+        (0.2, "image + mask"), (2.0, "N color fills\n+ 1 gray"), (3.8, "frozen\nDAv2 teacher"),
+        (5.6, "per-pixel\nmedian"), (7.4, "pseudo-label\n(virtual disparity)"), (9.2, "LoRA student\n(trained)"),
+    ]
+    for x, text in boxes_train:
+        box(x, 4.3, 1.5, 1.0, text)
+    for (x0, _), (x1, _) in zip(boxes_train[:-1], boxes_train[1:]):
+        arrow(x0 + 1.5, 4.8, x1, 4.8)
+
+    ax.text(0.1, 2.6, "Test", fontsize=FONT_SIZE + 1, fontweight="bold")
+    boxes_test = [(0.2, "image"), (3.0, "LoRA student"), (5.8, "depth")]
+    for x, text in boxes_test:
+        box(x, 1.3, 1.5, 1.0, text, color="#e8f4ea")
+    for (x0, _), (x1, _) in zip(boxes_test[:-1], boxes_test[1:]):
+        arrow(x0 + 1.5, 1.8, x1, 1.8)
+    ax.text(7.6, 1.8, "no mask needed", fontsize=FONT_SIZE, color="#2ca02c", fontweight="bold", va="center")
+
+    _save(fig, "method")
+    plt.close(fig)
+
+
+def _regenerate_fill_examples(sid: str, cfg_seed: int = 42, n: int = 2) -> list[np.ndarray]:
+    """Recreates the first n random-color fills exactly as pseudolabel.py did, for display
+    only (no model inference needed here)."""
+    rgb = _load_rgb("mirror3d_nyu", "train", sid)
+    mask = _load_mask("mirror3d_nyu", "train", sid)
+    rng = np.random.RandomState(cfg_seed + int(sid))
+    fills = []
+    for _ in range(n):
+        color = rng.randint(0, 256, size=3, dtype=np.uint8)
+        filled = rgb.copy()
+        filled[mask] = color
+        fills.append(filled)
+    return fills
+
+
+def fig_pseudolabel_examples():
+    """3. Pseudo-label examples: 3 training images x (rgb, 2 color fills, teacher-on-original,
+    median virtual label)."""
+    rows = load_metrics_per_image("B0")  # just to get a consistent image list isn't right for train;
+    with open(PROCESSED_DIR / "mirror3d_nyu" / "train" / "index.csv") as f:
+        train_rows = list(csv.DictReader(f))
+    train_rows.sort(key=lambda r: float(r["mirror_pixel_fraction"]), reverse=True)
+    sids = [r["sample_id"] for r in train_rows[:3]]
+
+    import hashlib
+    pl_hash = None
+    for p in (PROCESSED_DIR / "mirror3d_nyu" / "train" / "pseudolabel").glob(f"{sids[0]}_*.npz"):
+        pl_hash = p.stem.split("_")[-1]
+        break
+
+    fig, axes = plt.subplots(3, 5, figsize=(16, 9.6))
+    col_titles = ["rgb", "fill 1", "fill 2", "teacher on original", "virtual (median)"]
+    for row, sid in enumerate(sids):
+        rgb = _load_rgb("mirror3d_nyu", "train", sid)
+        mask = _load_mask("mirror3d_nyu", "train", sid)
+        fills = _regenerate_fill_examples(sid)
+        pl = np.load(PROCESSED_DIR / "mirror3d_nyu" / "train" / "pseudolabel" / f"{sid}_{pl_hash}.npz")
+
+        panels = [rgb, fills[0], fills[1], pl["teacher_orig_disp"], pl["virtual_disp"]]
+        depth_vmin = min(pl["teacher_orig_disp"].min(), pl["virtual_disp"].min())
+        depth_vmax = max(pl["teacher_orig_disp"].max(), pl["virtual_disp"].max())
+        for col, panel in enumerate(panels):
+            ax = axes[row, col]
+            if col < 3:
+                ax.imshow(panel)
+                _contour_mask(ax, mask)
+            else:
+                ax.imshow(panel, cmap=DEPTH_CMAP, vmin=depth_vmin, vmax=depth_vmax)
+            ax.set_xticks([]); ax.set_yticks([])
+            if row == 0:
+                ax.set_title(col_titles[col], fontsize=FONT_SIZE)
+        axes[row, 0].set_ylabel(sid, fontsize=FONT_SIZE)
+
+    _save(fig, "pseudolabels")
+    plt.close(fig)
+
+
+def fig_qualitative(best_exp: str = "e2", n: int = 6, sids: list[str] | None = None, name: str = "qualitative",
+                     note_fn=None):
+    """4. Qualitative comparison: n test images x (rgb, gt, B0, B1, best, error-of-best)."""
+    sids = sids or _pick_mirror3d_test_samples(n)
+    fig, axes = plt.subplots(len(sids), 6, figsize=(18, 3 * len(sids)), constrained_layout=True)
+    if len(sids) == 1:
+        axes = axes[None, :]
+    col_titles = ["rgb", "ground truth", "B0", "B1", "our best", "error (best)"]
+
+    for row, sid in enumerate(sids):
+        rgb = _load_rgb("mirror3d_nyu", "test", sid)
+        mask = _load_mask("mirror3d_nyu", "test", sid)
+        gt = _load_gt_depth("mirror3d_nyu", "test", sid)
+        b0 = _load_pred_depth("B0", "mirror3d_nyu", sid)
+        b1 = _load_pred_depth("B1", "mirror3d_nyu", sid)
+        best = _load_pred_depth(best_exp, "mirror3d_nyu", sid)
+
+        depth_panels = [gt, b0, b1, best]
+        valid_vals = np.concatenate([p[gt > 0] if p is not None else np.array([]) for p in depth_panels])
+        vmin, vmax = (valid_vals.min(), valid_vals.max()) if len(valid_vals) else (0, 1)
+
+        axes[row, 0].imshow(rgb)
+        _contour_mask(axes[row, 0], mask)
+        for col, panel in enumerate(depth_panels, start=1):
+            ax = axes[row, col]
+            im = ax.imshow(panel, cmap=DEPTH_CMAP, vmin=vmin, vmax=vmax)
+            _contour_mask(ax, mask)
+        err = np.where(gt > 0, np.abs(best - gt) / np.maximum(gt, 1e-6), 0)
+        im_err = axes[row, 5].imshow(err, cmap=ERROR_CMAP, vmin=0, vmax=ERROR_VMAX)
+        _contour_mask(axes[row, 5], mask)
+
+        for ax in axes[row]:
+            ax.set_xticks([]); ax.set_yticks([])
+        axes[row, 0].set_ylabel(sid, fontsize=FONT_SIZE)
+        if note_fn is not None:
+            axes[row, 5].set_xlabel(note_fn(sid), fontsize=FONT_SIZE - 2)
+        if row == 0:
+            for col, title in enumerate(col_titles):
+                axes[row, col].set_title(title, fontsize=FONT_SIZE)
+
+    fig.colorbar(im, ax=axes[:, 1:5].ravel().tolist(), shrink=0.6, label="depth (m)", pad=0.01)
+    fig.colorbar(im_err, ax=axes[:, 5].ravel().tolist(), shrink=0.6, label="|error| / gt", pad=0.01)
+    _save(fig, name)
+    plt.close(fig)
+
+
+def fig_birdseye(best_exp: str = "e2", n: int = 2):
+    """5. Top-down point cloud: n images x (B0, best), x vs depth, mirror points red."""
+    sids = _pick_mirror3d_test_samples(n)
+    fig, axes = plt.subplots(n, 2, figsize=(10, 4.2 * n))
+    if n == 1:
+        axes = axes[None, :]
+
+    with open(PROCESSED_DIR / "mirror3d_nyu" / "test" / "index.csv") as f:
+        index = {r["sample_id"]: r for r in csv.DictReader(f)}
+
+    for row, sid in enumerate(sids):
+        mask = _load_mask("mirror3d_nyu", "test", sid)
+        gt = _load_gt_depth("mirror3d_nyu", "test", sid)
+        valid_all = gt > 0
+        cx = float(index[sid]["cx"])
+        h, w = mask.shape
+        xs = np.arange(w)[None, :].repeat(h, axis=0)
+
+        for col, exp in enumerate(["B0", best_exp]):
+            pred = _load_pred_depth(exp, "mirror3d_nyu", sid)
+            from mirrordepth.evaluate import align_and_convert_to_depth
+            depth, _, _ = align_and_convert_to_depth(pred.astype(np.float64), gt.astype(np.float64), valid_all)
+            ax = axes[row, col]
+            sel = valid_all & ~mask
+            ax.scatter((xs[sel] - cx), depth[sel], s=1, c="#bbbbbb", alpha=0.3, label="non-mirror")
+            sel_m = valid_all & mask
+            if sel_m.any():
+                ax.scatter((xs[sel_m] - cx), depth[sel_m], s=2, c="#d62728", alpha=0.6, label="mirror")
+            ax.invert_yaxis()
+            ax.set_xlabel("x (px, centered)")
+            ax.set_ylabel("depth (m)")
+            ax.set_title(f"{sid}: {exp}", fontsize=FONT_SIZE)
+            if row == 0 and col == 0:
+                ax.legend(fontsize=FONT_SIZE - 2, markerscale=4)
+
+    _save(fig, "birdseye")
+    plt.close(fig)
+
+
+def fig_main_results(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"),
+                      datasets: list[str] = ("mirror3d_nyu", "booster")):
+    """6. Main results: grouped bars, mirror AbsRel (left) and delta<1.05 (right), per dataset."""
+    exps = [e for e in exps if (RUNS_DIR / (e if e not in ("E1","E2","E3","E4") else e.lower()) / "metrics.json").exists()]
+    exp_dirs = [(e, e if e in ("B0", "B1", "B2") else e.lower()) for e in exps]
+
+    fig, (ax_absrel, ax_delta) = plt.subplots(1, 2, figsize=(14, 5))
+    n_groups = len(datasets)
+    width = 0.8 / max(1, len(exp_dirs))
+
+    for i, (label, dirname) in enumerate(exp_dirs):
+        m = load_metrics(dirname)
+        absrels = [m[d]["mirror"]["AbsRel"] if d in m and m[d]["mirror"]["AbsRel"] is not None else 0 for d in datasets]
+        deltas = [m[d]["mirror"]["delta105"] if d in m and m[d]["mirror"]["delta105"] is not None else 0 for d in datasets]
+        xs = np.arange(n_groups) + i * width - 0.4 + width / 2
+        bars1 = ax_absrel.bar(xs, absrels, width=width, color=method_color(label), label=label)
+        bars2 = ax_delta.bar(xs, deltas, width=width, color=method_color(label), label=label)
+        for b, v in zip(bars1, absrels):
+            ax_absrel.text(b.get_x() + b.get_width() / 2, v, f"{v:.2f}", ha="center", va="bottom", fontsize=8)
+        for b, v in zip(bars2, deltas):
+            ax_delta.text(b.get_x() + b.get_width() / 2, v, f"{v:.2f}", ha="center", va="bottom", fontsize=8)
+
+    for ax, ylabel in [(ax_absrel, "mirror-region AbsRel (lower better)"), (ax_delta, "mirror-region delta<1.05 (higher better)")]:
+        ax.set_xticks(np.arange(n_groups))
+        ax.set_xticklabels(datasets)
+        ax.set_ylabel(ylabel)
+    ax_absrel.legend(fontsize=FONT_SIZE - 2, ncol=2)
+    _save(fig, "main_results")
+    plt.close(fig)
+
+
+def fig_tradeoff(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"), dataset: str = "mirror3d_nyu"):
+    """7. Trade-off: mirror AbsRel vs non-mirror AbsRel, one point per experiment, Mirror3D."""
+    fig, ax = plt.subplots(figsize=(6.5, 6))
+    for label in exps:
+        dirname = label if label in ("B0", "B1", "B2") else label.lower()
+        path = RUNS_DIR / dirname / "metrics.json"
+        if not path.exists():
+            continue
+        m = load_metrics(dirname)
+        if dataset not in m:
+            continue
+        x, y = m[dataset]["mirror"]["AbsRel"], m[dataset]["non_mirror"]["AbsRel"]
+        if x is None or y is None:
+            continue
+        ax.scatter([x], [y], s=80, color=method_color(label), zorder=3)
+        ax.annotate(label, (x, y), textcoords="offset points", xytext=(6, 4), fontsize=FONT_SIZE)
+    ax.set_xlabel(f"{dataset}: mirror-region AbsRel")
+    ax.set_ylabel(f"{dataset}: non-mirror AbsRel")
+    ax.annotate("better", xy=(0.02, 0.02), xycoords="axes fraction", fontsize=FONT_SIZE - 1, color="#2ca02c")
+    _save(fig, "tradeoff")
+    plt.close(fig)
+
+
+def fig_training_curves(exps: list[str] = ("e1", "e2", "e3", "e4")):
+    """8. Training curves: train loss + val mirror AbsRel per epoch, chosen checkpoint marked."""
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    for exp in exps:
+        hist = load_history(exp)
+        if not hist:
+            continue
+        epochs = [int(r["epoch"]) for r in hist]
+        train_loss = [float(r["train_total"]) for r in hist]
+        val_absrel = [float(r["val_mirror_absrel"]) for r in hist]
+        color = method_color(exp.upper())
+        axes[0].plot(epochs, train_loss, color=color, label=exp.upper())
+        axes[1].plot(epochs, val_absrel, color=color, label=exp.upper())
+        best_idx = int(np.argmin(val_absrel))
+        axes[1].scatter([epochs[best_idx]], [val_absrel[best_idx]], color=color, marker="*", s=150, zorder=3)
+    axes[0].set_xlabel("epoch"); axes[0].set_ylabel("train loss (total)")
+    axes[1].set_xlabel("epoch"); axes[1].set_ylabel("val mirror AbsRel")
+    axes[0].legend(fontsize=FONT_SIZE - 2)
+    _save(fig, "training_curves")
+    plt.close(fig)
+
+
+def fig_ablations(dataset: str = "mirror3d_nyu"):
+    """9. Ablations: mirror AbsRel vs LoRA rank, and vs w_mirror, with non-mirror AbsRel too."""
+    fig, (ax_rank, ax_w) = plt.subplots(1, 2, figsize=(14, 5))
+
+    rank_points = [(4, "a1_r4"), (16, "e1"), (8, "a1_r8"), (32, "a1_r32")]
+    rank_points.sort(key=lambda t: t[0])
+    ranks = [r for r, _ in rank_points]
+    mirror = [load_metrics(e)[dataset]["mirror"]["AbsRel"] for _, e in rank_points]
+    nonmirror = [load_metrics(e)[dataset]["non_mirror"]["AbsRel"] for _, e in rank_points]
+    ax_rank.plot(ranks, mirror, "o-", color=method_color("E1"), label="mirror")
+    ax_rank.plot(ranks, nonmirror, "o--", color="#999999", label="non-mirror")
+    ax_rank.set_xlabel("LoRA rank"); ax_rank.set_ylabel("AbsRel"); ax_rank.set_xscale("log", base=2)
+    ax_rank.set_xticks(ranks); ax_rank.set_xticklabels(ranks)
+    ax_rank.legend(fontsize=FONT_SIZE - 2)
+
+    w_points = [(1, "a2_w1"), (5, "e1"), (10, "a2_w10")]
+    ws = [w for w, _ in w_points]
+    mirror_w = [load_metrics(e)[dataset]["mirror"]["AbsRel"] for _, e in w_points]
+    nonmirror_w = [load_metrics(e)[dataset]["non_mirror"]["AbsRel"] for _, e in w_points]
+    ax_w.plot(ws, mirror_w, "o-", color=method_color("E1"), label="mirror")
+    ax_w.plot(ws, nonmirror_w, "o--", color="#999999", label="non-mirror")
+    ax_w.set_xlabel("w_mirror"); ax_w.set_ylabel("AbsRel")
+    ax_w.legend(fontsize=FONT_SIZE - 2)
+
+    _save(fig, "ablations")
+    plt.close(fig)
+
+
+def fig_by_mirror_size(best_exp: str = "e2"):
+    """10. Where it helps: per-image improvement (B0 - best, mirror AbsRel) vs mirror pixel
+    fraction, binned small/medium/large, both datasets combined (no images are reproduced
+    here, only aggregate numbers, so Booster's license caution doesn't apply)."""
+    b0_rows = {(r["dataset"], r["sample_id"]): r for r in load_metrics_per_image("B0")}
+    best_rows = load_metrics_per_image(best_exp)
+
+    fracs, deltas = [], []
+    for r in best_rows:
+        key = (r["dataset"], r["sample_id"])
+        if key not in b0_rows:
+            continue
+        b0_absrel = float(b0_rows[key]["AbsRel_mirror"])
+        best_absrel = float(r["AbsRel_mirror"])
+        if np.isnan(b0_absrel) or np.isnan(best_absrel):
+            continue
+        fracs.append(float(r["mirror_pixel_fraction"]))
+        deltas.append(b0_absrel - best_absrel)
+
+    fracs, deltas = np.array(fracs), np.array(deltas)
+    edges = np.quantile(fracs, [0, 1/3, 2/3, 1.0])
+    labels = ["small", "medium", "large"]
+    fig, ax = plt.subplots(figsize=(7, 5))
+    means, counts = [], []
+    for i in range(3):
+        sel = (fracs >= edges[i]) & (fracs <= edges[i + 1] if i == 2 else fracs < edges[i + 1])
+        means.append(deltas[sel].mean() if sel.any() else 0)
+        counts.append(int(sel.sum()))
+    bars = ax.bar(labels, means, color=method_color(best_exp.upper()))
+    for b, c in zip(bars, counts):
+        ax.text(b.get_x() + b.get_width() / 2, b.get_height(), f"n={c}", ha="center", va="bottom", fontsize=FONT_SIZE - 1)
+    ax.axhline(0, color="black", lw=0.8)
+    ax.set_ylabel("improvement over B0 (mirror AbsRel, higher better)")
+    ax.set_xlabel("mirror size (binned by pixel fraction)")
+    _save(fig, "by_mirror_size")
+    plt.close(fig)
+
+
+def fig_failures(best_exp: str = "e2", n: int = 3):
+    """11. Failure cases: the n test images where best improved least or got worse, same
+    layout as fig_qualitative, with a one-line note under each."""
+    b0_rows = {r["sample_id"]: r for r in load_metrics_per_image("B0") if r["dataset"] == "mirror3d_nyu"}
+    best_rows = {r["sample_id"]: r for r in load_metrics_per_image(best_exp) if r["dataset"] == "mirror3d_nyu"}
+
+    deltas = []
+    for sid, r in best_rows.items():
+        if sid not in b0_rows:
+            continue
+        b0_absrel = float(b0_rows[sid]["AbsRel_mirror"])
+        best_absrel = float(r["AbsRel_mirror"])
+        if np.isnan(b0_absrel) or np.isnan(best_absrel):
+            continue
+        deltas.append((sid, b0_absrel - best_absrel))
+    deltas.sort(key=lambda t: t[1])
+    worst = deltas[:n]
+    sids = [sid for sid, _ in worst]
+    notes = {sid: f"improvement over B0: {d:+.3f} AbsRel" for sid, d in worst}
+
+    fig_qualitative(best_exp=best_exp, sids=sids, name="failures", note_fn=lambda sid: notes[sid])
