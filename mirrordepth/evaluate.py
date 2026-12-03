@@ -1,9 +1,250 @@
-"""TODO: implemented in Phase 2 (see PLAN.md section 6)."""
+"""Phase 2: alignment + metrics, and the B0/B1 (no-training) baselines."""
+from __future__ import annotations
+
+import csv
+import json
+import logging
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+
+from mirrordepth.config import REPO_ROOT, Config, seed_everything
+from mirrordepth.models import infer_disparity, load_processor, load_teacher
+from mirrordepth.utils import is_stamped, write_stamp
+
+logger = logging.getLogger("mirrordepth")
+
+PROCESSED_DIR = REPO_ROOT / "data" / "processed"
+RUNS_DIR = REPO_ROOT / "runs"
+
+MAX_DEPTH_M = 10.0  # indoor room-scale cap (standard NYU-style eval convention)
+PLANARITY_RANSAC_ITERS = 200
+PLANARITY_INLIER_THRESH_M = 0.02
 
 
-def run_baselines(cfg, force: bool = False) -> None:
-    raise NotImplementedError("baselines stage: Phase 2, not yet implemented")
+def align_least_squares(pred_disp: np.ndarray, gt_depth: np.ndarray, valid: np.ndarray) -> tuple[float, float]:
+    """Scale+shift so pred_disp best matches 1/gt_depth (disparity space), over `valid` pixels."""
+    gt_disp = np.zeros_like(gt_depth, dtype=np.float64)
+    gt_disp[valid] = 1.0 / gt_depth[valid]
+    x = pred_disp[valid].astype(np.float64)
+    y = gt_disp[valid]
+    A = np.stack([x, np.ones_like(x)], axis=1)
+    sol, *_ = np.linalg.lstsq(A, y, rcond=None)
+    return float(sol[0]), float(sol[1])
 
 
-def run(cfg, force: bool = False) -> None:
-    raise NotImplementedError("evaluate stage: Phase 2, not yet implemented")
+def align_and_convert_to_depth(pred_disp: np.ndarray, gt_depth: np.ndarray, valid_all: np.ndarray,
+                                max_depth: float = MAX_DEPTH_M) -> tuple[np.ndarray, float, float]:
+    a, b = align_least_squares(pred_disp, gt_depth, valid_all)
+    aligned_disp = a * pred_disp + b
+    depth_pred = np.zeros_like(pred_disp, dtype=np.float32)
+    pos = aligned_disp > 1e-6
+    depth_pred[pos] = 1.0 / aligned_disp[pos]
+    depth_pred = np.clip(depth_pred, 0.0, max_depth)
+    return depth_pred, a, b
+
+
+def compute_metrics(depth_pred: np.ndarray, gt_depth: np.ndarray, valid: np.ndarray) -> dict:
+    n = int(valid.sum())
+    if n == 0:
+        return {"AbsRel": float("nan"), "RMSE": float("nan"), "delta125": float("nan"),
+                "delta105": float("nan"), "n_valid": 0}
+    p, g = depth_pred[valid], gt_depth[valid]
+    ratio = np.maximum(p / g, g / p)
+    return {
+        "AbsRel": float(np.mean(np.abs(p - g) / g)),
+        "RMSE": float(np.sqrt(np.mean((p - g) ** 2))),
+        "delta125": float(np.mean(ratio < 1.25)),
+        "delta105": float(np.mean(ratio < 1.05)),
+        "n_valid": n,
+    }
+
+
+def _backproject(depth: np.ndarray, fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
+    h, w = depth.shape
+    ys, xs = np.mgrid[0:h, 0:w]
+    z = depth
+    x = (xs - cx) * z / fx
+    y = (ys - cy) * z / fy
+    return np.stack([x, y, z], axis=-1)
+
+
+def _ransac_plane_mean_dist(points: np.ndarray, seed: int) -> float | None:
+    """Fit a plane via RANSAC (robust to a few wild outliers), then return the MEDIAN distance
+    of ALL region points to that plane -- not just the inlier subset used to fit it, which
+    would trivially look flat regardless of how bumpy the rest of the prediction is."""
+    rng = np.random.RandomState(seed)
+    n = len(points)
+    if n < 3:
+        return None
+    best_inliers, best_count = None, -1
+    for _ in range(PLANARITY_RANSAC_ITERS):
+        p1, p2, p3 = points[rng.choice(n, 3, replace=False)]
+        normal = np.cross(p2 - p1, p3 - p1)
+        norm = np.linalg.norm(normal)
+        if norm < 1e-8:
+            continue
+        normal = normal / norm
+        dist = np.abs(points @ normal - normal @ p1)
+        inliers = dist < PLANARITY_INLIER_THRESH_M
+        if inliers.sum() > best_count:
+            best_count, best_inliers = inliers.sum(), inliers
+    if best_inliers is None or best_inliers.sum() < 3:
+        return None
+    pts = points[best_inliers]
+    centroid = pts.mean(axis=0)
+    _, _, vt = np.linalg.svd(pts - centroid, full_matrices=False)
+    normal = vt[-1]
+    dist_all = np.abs(points @ normal - normal @ centroid)
+    return float(np.median(dist_all))
+
+
+def planarity_score(depth_pred: np.ndarray, mirror_mask: np.ndarray, fx: float, fy: float,
+                     cx: float, cy: float, valid: np.ndarray, seed: int) -> float | None:
+    region = mirror_mask & valid
+    if region.sum() < 3:
+        return None
+    points = _backproject(depth_pred, fx, fy, cx, cy)[region]
+    return _ransac_plane_mean_dist(points, seed)
+
+
+def _boundary_mean_fill(rgb: np.ndarray, mirror_mask: np.ndarray, dilate_px: int = 7) -> np.ndarray:
+    """B1: fill the mirror region with the mean color of its boundary (legacy pipeline's fill,
+    using the ground-truth mask instead of SAM)."""
+    mask_bin = (mirror_mask > 0).astype(np.uint8)
+    if mask_bin.sum() == 0:
+        return rgb
+    kernel = np.ones((dilate_px * 2 + 1, dilate_px * 2 + 1), np.uint8)
+    dilated = cv2.dilate(mask_bin, kernel)
+    boundary = (dilated > 0) & (mask_bin == 0)
+    if not boundary.any():
+        boundary = dilated > 0
+    mean_color = rgb[boundary].reshape(-1, 3).mean(axis=0)
+    filled = rgb.copy()
+    filled[mask_bin > 0] = mean_color.astype(np.uint8)
+    return filled
+
+
+def _iter_split_samples(dataset: str, split: str):
+    index_path = PROCESSED_DIR / dataset / split / "index.csv"
+    with open(index_path) as f:
+        for row in csv.DictReader(f):
+            yield row
+
+
+def _load_sample(dataset: str, split: str, sample_id: str):
+    base = PROCESSED_DIR / dataset / split
+    rgb = np.array(Image.open(base / "rgb" / f"{sample_id}.png").convert("RGB"))
+    depth = np.load(base / "depth" / f"{sample_id}.npz")["depth"]
+    mask = np.array(Image.open(base / "mask" / f"{sample_id}.png")) > 0
+    return rgb, depth, mask
+
+
+def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, device: str,
+                   fill_fn, seed: int) -> tuple[list[dict], dict]:
+    preds_dir = RUNS_DIR / exp_name / "preds"
+    preds_dir.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for row in _iter_split_samples(dataset, split):
+        sid = row["sample_id"]
+        rgb, gt_depth, mirror_mask = _load_sample(dataset, split, sid)
+        fx, fy, cx, cy = float(row["fx"]), float(row["fy"]), float(row["cx"]), float(row["cy"])
+
+        input_rgb = fill_fn(rgb, mirror_mask) if fill_fn is not None else rgb
+        pred_disp_t = infer_disparity(model, processor, Image.fromarray(input_rgb), device)
+        pred_disp = pred_disp_t.numpy().astype(np.float64)
+
+        valid_all = gt_depth > 0
+        depth_pred, a, b = align_and_convert_to_depth(pred_disp, gt_depth, valid_all)
+
+        m_mirror = compute_metrics(depth_pred, gt_depth, valid_all & mirror_mask)
+        m_nonmirror = compute_metrics(depth_pred, gt_depth, valid_all & ~mirror_mask)
+        m_all = compute_metrics(depth_pred, gt_depth, valid_all)
+        planarity = planarity_score(depth_pred, mirror_mask, fx, fy, cx, cy, valid_all, seed)
+
+        np.savez_compressed(preds_dir / f"{dataset}_{sid}.npz", depth=depth_pred.astype(np.float16))
+
+        rows.append({
+            "dataset": dataset, "sample_id": sid,
+            "mirror_pixel_fraction": float(row["mirror_pixel_fraction"]),
+            "scale_a": a, "shift_b": b, "planarity_m": planarity,
+            **{f"{k}_mirror": v for k, v in m_mirror.items()},
+            **{f"{k}_nonmirror": v for k, v in m_nonmirror.items()},
+            **{f"{k}_all": v for k, v in m_all.items()},
+        })
+
+    def _agg(rows, prefix):
+        keys = ["AbsRel", "RMSE", "delta125", "delta105"]
+        out = {}
+        for k in keys:
+            vals = [r[f"{k}_{prefix}"] for r in rows if not np.isnan(r[f"{k}_{prefix}"])]
+            out[k] = float(np.mean(vals)) if vals else None
+        return out
+
+    planarity_vals = [r["planarity_m"] for r in rows if r["planarity_m"] is not None]
+    summary = {
+        "n_images": len(rows),
+        "mirror": _agg(rows, "mirror"),
+        "non_mirror": _agg(rows, "nonmirror"),
+        "all": _agg(rows, "all"),
+        "planarity_mean_m": float(np.mean(planarity_vals)) if planarity_vals else None,
+    }
+    return rows, summary
+
+
+def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, fill_fn, force: bool) -> dict:
+    out_dir = RUNS_DIR / exp_name
+    if not force and is_stamped(out_dir, cfg.hash()):
+        logger.info("%s already evaluated, skipping (use --force baselines to rerun)", exp_name)
+        with open(out_dir / "metrics.json") as f:
+            return json.load(f)
+
+    all_rows = []
+    metrics = {}
+    datasets = [(cfg.data.datasets[0], "test"), (cfg.data.test_dataset, "test")]
+    for dataset, split in datasets:
+        rows, summary = _eval_dataset(exp_name, dataset, split, model, processor, device, fill_fn, cfg.seed)
+        all_rows.extend(rows)
+        metrics[dataset] = summary
+        logger.info("%s / %s: mirror AbsRel=%.4f delta105=%.4f | non-mirror AbsRel=%.4f | planarity=%s m",
+                    exp_name, dataset, summary["mirror"]["AbsRel"] or float("nan"),
+                    summary["mirror"]["delta105"] or float("nan"),
+                    summary["non_mirror"]["AbsRel"] or float("nan"),
+                    f"{summary['planarity_mean_m']:.4f}" if summary["planarity_mean_m"] else "n/a")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(all_rows[0].keys()) if all_rows else []
+    with open(out_dir / "metrics_per_image.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(all_rows)
+    with open(out_dir / "metrics.json", "w") as f:
+        json.dump(metrics, f, indent=2)
+
+    write_stamp(out_dir, cfg.hash())
+    return metrics
+
+
+def run_baselines(cfg: Config, force: bool = False) -> None:
+    seed_everything(cfg.seed, logger)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = load_processor(cfg.model.base)
+    teacher = load_teacher(cfg.model.base, device)
+
+    _run_experiment("B0", cfg, teacher, processor, device, fill_fn=None, force=force)
+    _run_experiment("B1", cfg, teacher, processor, device, fill_fn=_boundary_mean_fill, force=force)
+
+
+def run(cfg: Config, force: bool = False) -> None:
+    """Evaluate the trained student checkpoint for this experiment (cfg.exp_name)."""
+    from mirrordepth import models as models_mod
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = load_processor(cfg.model.base)
+    ckpt_dir = RUNS_DIR / cfg.exp_name / "checkpoints" / "best"
+    model = models_mod.load_adapter(cfg, str(ckpt_dir), device)
+    _run_experiment(cfg.exp_name, cfg, model, processor, device, fill_fn=None, force=force)

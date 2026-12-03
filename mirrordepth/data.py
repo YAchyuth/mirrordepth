@@ -40,6 +40,14 @@ NYU_W_BORDER = (NYU_ORI_W - NYU_NEW_W) // 2
 NYU_H_BORDER = (NYU_ORI_H - NYU_NEW_H) // 2
 NYU_VAL_FRACTION = 0.2
 
+# Official NYU Depth V2 toolbox calibration (camera_params.m), for the original 640x480 frame;
+# shifted for our center crop (focal length is unaffected by cropping, only the principal point).
+NYU_FX, NYU_FY = 518.8579, 519.4696
+NYU_CX, NYU_CY = 325.5824 - NYU_W_BORDER, 253.7362 - NYU_H_BORDER
+
+INDEX_FIELDNAMES = ["sample_id", "mirror_pixel_fraction", "invalid_depth_in_mirror_fraction",
+                    "mirror_visibility", "fx", "fy", "cx", "cy"]
+
 
 def _download(url: str, dest: Path) -> None:
     if dest.exists():
@@ -176,6 +184,7 @@ def _process_mirror3d_nyu(cfg: Config, force: bool) -> dict:
                 "mirror_pixel_fraction": f"{mirror_frac:.6f}",
                 "invalid_depth_in_mirror_fraction": f"{invalid_in_mirror_frac:.6f}",
                 "mirror_visibility": images[sid_str]["mirror_visibility"],
+                "fx": f"{NYU_FX:.4f}", "fy": f"{NYU_FY:.4f}", "cx": f"{NYU_CX:.4f}", "cy": f"{NYU_CY:.4f}",
             })
 
     stats = {}
@@ -183,8 +192,7 @@ def _process_mirror3d_nyu(cfg: Config, force: bool) -> dict:
         split_dir = out_root / split
         split_dir.mkdir(parents=True, exist_ok=True)
         with open(split_dir / "index.csv", "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=["sample_id", "mirror_pixel_fraction",
-                                                     "invalid_depth_in_mirror_fraction", "mirror_visibility"])
+            writer = csv.DictWriter(f, fieldnames=INDEX_FIELDNAMES)
             writer.writeheader()
             writer.writerows(rows)
         fracs = [float(r["mirror_pixel_fraction"]) for r in rows]
@@ -237,24 +245,31 @@ def _find_booster_scenes(unzip_dir: Path) -> list[Path]:
     return sorted(p.parent for p in unzip_dir.rglob("disp_00.npy"))
 
 
-def _parse_calib_fx_baseline_mm(calib_path: Path) -> tuple[float, float]:
-    """Returns (fx in pixels, baseline in mm) from calib_00-02.xml (OpenCV FileStorage format,
-    standard stereo-rectification output: proj_matL's data row0 = [fx, 0, cx, 0]; baselineLR
-    is already in mm -- verified against an extracted sample, not guessed)."""
+def _parse_calib(calib_path: Path) -> dict:
+    """calib_00-02.xml is OpenCV FileStorage format (standard stereo-rectification output):
+    proj_matL's data is the row-major 3x4 [[fx,0,cx,0],[0,fy,cy,0],[0,0,1,0]]; baselineLR is
+    already in mm -- verified against an extracted sample, not guessed."""
     import xml.etree.ElementTree as ET
 
     root = ET.parse(calib_path).getroot()
     proj_mat_data = root.findtext("proj_matL/data")
     if proj_mat_data is None:
         raise ValueError(f"no <proj_matL><data> in {calib_path}")
-    fx = float(proj_mat_data.split()[0])
-    baseline_mm = float(root.findtext("baselineLR"))
-    return fx, baseline_mm
+    vals = [float(v) for v in proj_mat_data.split()]
+    return {
+        "fx": vals[0], "cx": vals[2],
+        "fy": vals[5], "cy": vals[6],
+        "baseline_mm": float(root.findtext("baselineLR")),
+    }
+
+
+def _longest_side_scale(h: int, w: int, max_side: int) -> float:
+    return min(1.0, max_side / max(h, w))
 
 
 def _downsample_longest_side(arr: np.ndarray, max_side: int, is_mask: bool) -> np.ndarray:
     h, w = arr.shape[:2]
-    scale = max_side / max(h, w)
+    scale = _longest_side_scale(h, w, max_side)
     if scale >= 1.0:
         return arr
     new_w, new_h = round(w * scale), round(h * scale)
@@ -283,15 +298,16 @@ def _process_booster(cfg: Config, force: bool) -> dict:
         occ_valid = np.array(Image.open(scene_dir / "mask_00.png")) > 0
         mask_cat = np.array(Image.open(scene_dir / "mask_cat.png"))
 
-        fx, baseline_mm = _parse_calib_fx_baseline_mm(scene_dir / "calib_00-02.xml")
+        calib = _parse_calib(scene_dir / "calib_00-02.xml")
         valid = occ_valid & (disp > 0)
         depth_mm = np.zeros_like(disp, dtype=np.float32)
-        depth_mm[valid] = (fx * baseline_mm) / disp[valid]
+        depth_mm[valid] = (calib["fx"] * calib["baseline_mm"]) / disp[valid]
         depth_m = depth_mm / 1000.0
         depth_m[~valid] = 0.0
 
         mirror_mask_255 = (mask_cat == BOOSTER_MIRROR_CLASS).astype(np.uint8) * 255
 
+        scale = _longest_side_scale(*rgb.shape[:2], max_side)
         rgb_small = _downsample_longest_side(rgb, max_side, is_mask=False)
         depth_small = _downsample_longest_side(depth_m, max_side, is_mask=True)
         mask_small = _downsample_longest_side(mirror_mask_255, max_side, is_mask=True)
@@ -307,13 +323,14 @@ def _process_booster(cfg: Config, force: bool) -> dict:
             "mirror_pixel_fraction": f"{mirror_frac:.6f}",
             "invalid_depth_in_mirror_fraction": f"{invalid_in_mirror_frac:.6f}",
             "mirror_visibility": "",
+            "fx": f"{calib['fx'] * scale:.4f}", "fy": f"{calib['fy'] * scale:.4f}",
+            "cx": f"{calib['cx'] * scale:.4f}", "cy": f"{calib['cy'] * scale:.4f}",
         })
 
     split_dir = out_root / "test"
     split_dir.mkdir(parents=True, exist_ok=True)
     with open(split_dir / "index.csv", "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["sample_id", "mirror_pixel_fraction",
-                                                 "invalid_depth_in_mirror_fraction", "mirror_visibility"])
+        writer = csv.DictWriter(f, fieldnames=INDEX_FIELDNAMES)
         writer.writeheader()
         writer.writerows(rows)
 

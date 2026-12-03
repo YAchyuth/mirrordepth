@@ -8,7 +8,8 @@ model:
     r: 16
     alpha: 16
     dropout: 0.05
-    target_modules: [query, value]
+    # DAv2-hf's backbone is DINOv2 (q_proj/k_proj/v_proj/o_proj), not generic ViT's query/value.
+    target_modules: [q_proj, v_proj]
   aux_mask_head: false  # set true for E4
 
 data:
