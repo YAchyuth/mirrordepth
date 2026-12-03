@@ -39,11 +39,14 @@ def _row_values(dirname: str) -> dict:
                 key = f"{ds}_{ps}_{metric}"
                 val = m.get(ds, {}).get(ps, {}).get(metric)
                 out[key] = round(val, 4) if val is not None else ""
+        planarity = m.get(ds, {}).get("planarity_mean_m")
+        out[f"{ds}_planarity_mean_m"] = round(planarity, 4) if planarity is not None else ""
     return out
 
 
 def _write_table(rows: list[tuple[str, str]], out_name: str, note: str = "") -> None:
     fieldnames = ["method"] + [f"{ds}_{ps}_{metric}" for ds in DATASETS for ps in PIXEL_SETS for metric in METRICS]
+    fieldnames += [f"{ds}_planarity_mean_m" for ds in DATASETS]
     table_rows = []
     for label, dirname in rows:
         row = {"method": label, **_row_values(dirname)}
