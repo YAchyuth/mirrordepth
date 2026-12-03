@@ -1,0 +1,43 @@
+# Default config for the mirror-aware monocular depth project (PLAN.md).
+exp_name: default
+seed: 42
+
+model:
+  base: depth-anything/Depth-Anything-V2-Small-hf
+  lora:
+    r: 16
+    alpha: 16
+    dropout: 0.05
+    target_modules: [query, value]
+  aux_mask_head: false  # set true for E4
+
+data:
+  datasets: [mirror3d_nyu]
+  test_dataset: booster
+  processed_dir: data/processed
+  booster_max_side: 1024
+
+pseudolabel:
+  num_random_fills: 5
+  include_gray_fill: true
+
+loss:
+  w_mirror: 5.0
+  w_distill: 0.5
+  w_grad_matching: 0.5
+  w_mask_head: 0.2  # only used when model.aux_mask_head is true
+
+train:
+  optimizer: adamw
+  lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_steps: 500
+  schedule: cosine
+  epochs: 20
+  batch_size: 8
+  input_size: 518
+  precision: bf16
+
+eval:
+  align: least_squares_disparity
+  thresholds: [1.25, 1.05]
