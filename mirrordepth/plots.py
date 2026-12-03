@@ -142,7 +142,7 @@ def fig_teaser(best_exp: str = "e2"):
         ax.set_yticks([])
     fig.suptitle("Zero-shot depth is fooled by the mirror's reflection; our model is not")
     _save(fig, "teaser")
-    plt.close(fig)
+    return fig
 
 
 def fig_method_overview():
@@ -181,7 +181,7 @@ def fig_method_overview():
     ax.text(7.6, 1.8, "no mask needed", fontsize=FONT_SIZE, color="#2ca02c", fontweight="bold", va="center")
 
     _save(fig, "method")
-    plt.close(fig)
+    return fig
 
 
 def _regenerate_fill_examples(sid: str, cfg_seed: int = 42, n: int = 2) -> list[np.ndarray]:
@@ -238,7 +238,7 @@ def fig_pseudolabel_examples():
         axes[row, 0].set_ylabel(sid, fontsize=FONT_SIZE)
 
     _save(fig, "pseudolabels")
-    plt.close(fig)
+    return fig
 
 
 def fig_qualitative(best_exp: str = "e2", n: int = 6, sids: list[str] | None = None, name: str = "qualitative",
@@ -284,7 +284,7 @@ def fig_qualitative(best_exp: str = "e2", n: int = 6, sids: list[str] | None = N
     fig.colorbar(im, ax=axes[:, 1:5].ravel().tolist(), shrink=0.6, label="depth (m)", pad=0.01)
     fig.colorbar(im_err, ax=axes[:, 5].ravel().tolist(), shrink=0.6, label="|error| / gt", pad=0.01)
     _save(fig, name)
-    plt.close(fig)
+    return fig
 
 
 def fig_birdseye(best_exp: str = "e2", n: int = 2):
@@ -323,7 +323,7 @@ def fig_birdseye(best_exp: str = "e2", n: int = 2):
                 ax.legend(fontsize=FONT_SIZE - 2, markerscale=4)
 
     _save(fig, "birdseye")
-    plt.close(fig)
+    return fig
 
 
 def fig_main_results(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"),
@@ -354,7 +354,7 @@ def fig_main_results(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"),
         ax.set_ylabel(ylabel)
     ax_absrel.legend(fontsize=FONT_SIZE - 2, ncol=2)
     _save(fig, "main_results")
-    plt.close(fig)
+    return fig
 
 
 def fig_tradeoff(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"), dataset: str = "mirror3d_nyu"):
@@ -377,7 +377,7 @@ def fig_tradeoff(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"), dataset
     ax.set_ylabel(f"{dataset}: non-mirror AbsRel")
     ax.annotate("better", xy=(0.02, 0.02), xycoords="axes fraction", fontsize=FONT_SIZE - 1, color="#2ca02c")
     _save(fig, "tradeoff")
-    plt.close(fig)
+    return fig
 
 
 def fig_training_curves(exps: list[str] = ("e1", "e2", "e3", "e4")):
@@ -399,7 +399,7 @@ def fig_training_curves(exps: list[str] = ("e1", "e2", "e3", "e4")):
     axes[1].set_xlabel("epoch"); axes[1].set_ylabel("val mirror AbsRel")
     axes[0].legend(fontsize=FONT_SIZE - 2)
     _save(fig, "training_curves")
-    plt.close(fig)
+    return fig
 
 
 def fig_ablations(dataset: str = "mirror3d_nyu"):
@@ -427,7 +427,7 @@ def fig_ablations(dataset: str = "mirror3d_nyu"):
     ax_w.legend(fontsize=FONT_SIZE - 2)
 
     _save(fig, "ablations")
-    plt.close(fig)
+    return fig
 
 
 def fig_by_mirror_size(best_exp: str = "e2"):
@@ -465,7 +465,7 @@ def fig_by_mirror_size(best_exp: str = "e2"):
     ax.set_ylabel("improvement over B0 (mirror AbsRel, higher better)")
     ax.set_xlabel("mirror size (binned by pixel fraction)")
     _save(fig, "by_mirror_size")
-    plt.close(fig)
+    return fig
 
 
 def fig_failures(best_exp: str = "e2", n: int = 3):
@@ -488,4 +488,4 @@ def fig_failures(best_exp: str = "e2", n: int = 3):
     sids = [sid for sid, _ in worst]
     notes = {sid: f"improvement over B0: {d:+.3f} AbsRel" for sid, d in worst}
 
-    fig_qualitative(best_exp=best_exp, sids=sids, name="failures", note_fn=lambda sid: notes[sid])
+    return fig_qualitative(best_exp=best_exp, sids=sids, name="failures", note_fn=lambda sid: notes[sid])

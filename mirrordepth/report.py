@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import logging
 
+import matplotlib.pyplot as plt
+
 from mirrordepth import plots
 from mirrordepth.config import REPO_ROOT, Config
 
@@ -70,7 +72,7 @@ def run(cfg: Config, force: bool = False) -> None:
     for fn in [plots.fig_teaser, plots.fig_method_overview, plots.fig_pseudolabel_examples,
                plots.fig_qualitative, plots.fig_birdseye, plots.fig_main_results, plots.fig_tradeoff,
                plots.fig_training_curves, plots.fig_ablations, plots.fig_by_mirror_size, plots.fig_failures]:
-        fn()
+        plt.close(fn())
         logger.info("figure: %s", fn.__name__)
 
     logger.info("report complete: results/ and results/figures/")
