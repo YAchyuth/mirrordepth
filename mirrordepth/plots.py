@@ -184,58 +184,57 @@ def fig_method_overview():
     return fig
 
 
-def _regenerate_fill_examples(sid: str, cfg_seed: int = 42, n: int = 2) -> list[np.ndarray]:
-    """Recreates the first n random-color fills exactly as pseudolabel.py did, for display
-    only (no model inference needed here)."""
-    rgb = _load_rgb("mirror3d_nyu", "train", sid)
-    mask = _load_mask("mirror3d_nyu", "train", sid)
-    rng = np.random.RandomState(cfg_seed + int(sid))
-    fills = []
-    for _ in range(n):
-        color = rng.randint(0, 256, size=3, dtype=np.uint8)
-        filled = rgb.copy()
-        filled[mask] = color
-        fills.append(filled)
-    return fills
+def fig_pseudolabels():
+    """3. Pseudo-label comparison (Phase 8): RGB+ring, teacher-on-original, color-fill label,
+    plane-fit label, ground truth -- for the 5 images in runs/_checks/pseudolabel_compare/
+    (written by pseudolabel.py's _save_compare_data, for both label methods regardless of
+    which one is active in the training config). Unreliable plane-fit instances are hatched."""
+    compare_dir = RUNS_DIR / "_checks" / "pseudolabel_compare"
+    sids = sorted((p.stem for p in compare_dir.glob("*.npz")),
+                  key=lambda sid: -float(sid) if sid.isdigit() else 0)
+    # fixed order: the 3 originally-called-out samples first, then whatever else was saved.
+    preferred = [s for s in ["739", "664", "1269"] if s in sids]
+    sids = preferred + [s for s in sids if s not in preferred]
 
+    fig, axes = plt.subplots(len(sids), 5, figsize=(17, 3.2 * len(sids)), constrained_layout=True)
+    col_titles = ["rgb + ring", "teacher on original", "color-fill label", "plane-fit label", "ground truth"]
 
-def fig_pseudolabel_examples():
-    """3. Pseudo-label examples: 3 training images x (rgb, 2 color fills, teacher-on-original,
-    median virtual label)."""
-    rows = load_metrics_per_image("B0")  # just to get a consistent image list isn't right for train;
-    with open(PROCESSED_DIR / "mirror3d_nyu" / "train" / "index.csv") as f:
-        train_rows = list(csv.DictReader(f))
-    train_rows.sort(key=lambda r: float(r["mirror_pixel_fraction"]), reverse=True)
-    sids = [r["sample_id"] for r in train_rows[:3]]
-
-    import hashlib
-    pl_hash = None
-    for p in (PROCESSED_DIR / "mirror3d_nyu" / "train" / "pseudolabel").glob(f"{sids[0]}_*.npz"):
-        pl_hash = p.stem.split("_")[-1]
-        break
-
-    fig, axes = plt.subplots(3, 5, figsize=(16, 9.6))
-    col_titles = ["rgb", "fill 1", "fill 2", "teacher on original", "virtual (median)"]
     for row, sid in enumerate(sids):
         rgb = _load_rgb("mirror3d_nyu", "train", sid)
         mask = _load_mask("mirror3d_nyu", "train", sid)
-        fills = _regenerate_fill_examples(sid)
-        pl = np.load(PROCESSED_DIR / "mirror3d_nyu" / "train" / "pseudolabel" / f"{sid}_{pl_hash}.npz")
+        gt = _load_gt_depth("mirror3d_nyu", "train", sid)
+        cmp = np.load(compare_dir / f"{sid}.npz")
+        stats = json.loads((compare_dir / f"{sid}_stats.json").read_text())
+        teacher_orig, color_fill, plane_fit = cmp["teacher_orig_disp"], cmp["color_fill_disp"], cmp["plane_fit_disp"]
+        reliability, ring = cmp["reliability"], cmp["ring"]
 
-        panels = [rgb, fills[0], fills[1], pl["teacher_orig_disp"], pl["virtual_disp"]]
-        depth_vmin = min(pl["teacher_orig_disp"].min(), pl["virtual_disp"].min())
-        depth_vmax = max(pl["teacher_orig_disp"].max(), pl["virtual_disp"].max())
-        for col, panel in enumerate(panels):
+        disp_vmin = min(teacher_orig.min(), color_fill.min(), plane_fit.min())
+        disp_vmax = max(teacher_orig.max(), color_fill.max(), plane_fit.max())
+
+        ax = axes[row, 0]
+        ax.imshow(rgb)
+        _contour_mask(ax, mask)
+        if ring.any():
+            ax.contourf(ring, levels=[0.5, 1.5], colors=["#00ffff"], alpha=0.5)
+        unreliable = any(not s["reliable"] for s in stats)
+
+        for col, panel in [(1, teacher_orig), (2, color_fill), (3, plane_fit)]:
             ax = axes[row, col]
-            if col < 3:
-                ax.imshow(panel)
-                _contour_mask(ax, mask)
-            else:
-                ax.imshow(panel, cmap=DEPTH_CMAP, vmin=depth_vmin, vmax=depth_vmax)
+            ax.imshow(panel, cmap=DEPTH_CMAP, vmin=disp_vmin, vmax=disp_vmax)
+            _contour_mask(ax, mask)
+            if col == 3 and unreliable and (reliability < 0.5).any():
+                ax.contourf(reliability < 0.5, levels=[0.5, 1.5], colors="none", hatches=["////"])
+
+        ax = axes[row, 4]
+        ax.imshow(gt, cmap=DEPTH_CMAP, vmin=0, vmax=max(float(gt.max()), 1e-6))
+        _contour_mask(ax, mask)
+
+        for ax in axes[row]:
             ax.set_xticks([]); ax.set_yticks([])
-            if row == 0:
-                ax.set_title(col_titles[col], fontsize=FONT_SIZE)
         axes[row, 0].set_ylabel(sid, fontsize=FONT_SIZE)
+        if row == 0:
+            for col, title in enumerate(col_titles):
+                axes[row, col].set_title(title, fontsize=FONT_SIZE)
 
     _save(fig, "pseudolabels")
     return fig

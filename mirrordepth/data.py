@@ -140,13 +140,17 @@ def _refined_depth_m(raw_mm: np.ndarray, delta_mm: np.ndarray, instance_mask: np
     return refined_mm.astype(np.float32) / 1000.0
 
 
-def _write_sample(out_dir: Path, name: str, rgb: np.ndarray, depth_m: np.ndarray, mask: np.ndarray) -> None:
+def _write_sample(out_dir: Path, name: str, rgb: np.ndarray, depth_m: np.ndarray, mask: np.ndarray,
+                   instance: np.ndarray | None = None) -> None:
     (out_dir / "rgb").mkdir(parents=True, exist_ok=True)
     (out_dir / "depth").mkdir(parents=True, exist_ok=True)
     (out_dir / "mask").mkdir(parents=True, exist_ok=True)
     Image.fromarray(rgb).save(out_dir / "rgb" / f"{name}.png")
     np.savez_compressed(out_dir / "depth" / f"{name}.npz", depth=depth_m.astype(np.float32))
     Image.fromarray(mask).save(out_dir / "mask" / f"{name}.png")
+    if instance is not None:
+        (out_dir / "instance").mkdir(parents=True, exist_ok=True)
+        Image.fromarray(instance).save(out_dir / "instance" / f"{name}.png")
 
 
 def _process_mirror3d_nyu(cfg: Config, force: bool) -> dict:
@@ -174,7 +178,10 @@ def _process_mirror3d_nyu(cfg: Config, force: bool) -> dict:
             depth_m = _refined_depth_m(raw_depth_mm, delta_mm, instance_mask)
             mask_255 = (instance_mask > 0).astype(np.uint8) * 255
 
-            _write_sample(out_root / split, sid_str, rgb, depth_m, mask_255)
+            # Phase 8: per-instance plane-fit labels need Mirror3D's own instance IDs (several
+            # mirrors in one image get separate IDs here), not just the binary mask.
+            _write_sample(out_root / split, sid_str, rgb, depth_m, mask_255,
+                           instance=instance_mask.astype(np.uint16))
 
             mirror_px = mask_255 > 0
             mirror_frac = float(mirror_px.mean())

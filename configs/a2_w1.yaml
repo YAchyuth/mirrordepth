@@ -19,8 +19,17 @@ data:
   booster_max_side: 1024
 
 pseudolabel:
-  num_random_fills: 5
-  include_gray_fill: true
+  method: plane_fit  # plane_fit (Phase 8) | color_fill (Phase 3, kept for E1c comparison)
+  num_random_fills: 5       # color_fill only
+  include_gray_fill: true   # color_fill only
+  ring_r_in: 8               # plane_fit only: inner radius (px) of the fitting ring
+  ring_r_out: 24              # plane_fit only: outer radius (px) of the fitting ring
+  ransac_inlier_frac: 0.02   # plane_fit only: inlier threshold, as a fraction of the ring's median disparity
+  ransac_iters: 500          # plane_fit only
+  min_inliers: 300           # plane_fit only: reliability threshold
+  min_inlier_ratio: 0.5      # plane_fit only: reliability threshold
+  min_perimeter_coverage: 0.25  # plane_fit only: reliability threshold
+  min_instance_area_frac: 0.005  # plane_fit only: drop connected components smaller than this
 
 loss:
   w_mirror: 1.0

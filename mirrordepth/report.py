@@ -72,7 +72,7 @@ def run(cfg: Config, force: bool = False) -> None:
     _write_table(ABLATION_ROWS, "ablation_table")
     logger.info("wrote results/main_table.{md,csv} and results/ablation_table.md")
 
-    for fn in [plots.fig_teaser, plots.fig_method_overview, plots.fig_pseudolabel_examples,
+    for fn in [plots.fig_teaser, plots.fig_method_overview, plots.fig_pseudolabels,
                plots.fig_qualitative, plots.fig_birdseye, plots.fig_main_results, plots.fig_tradeoff,
                plots.fig_training_curves, plots.fig_ablations, plots.fig_by_mirror_size, plots.fig_failures]:
         plt.close(fn())

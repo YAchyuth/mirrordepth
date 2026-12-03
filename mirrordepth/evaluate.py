@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from mirrordepth import planefit
 from mirrordepth.config import REPO_ROOT, Config, seed_everything
 from mirrordepth.models import infer_disparity, load_processor, load_teacher
 
@@ -127,6 +128,13 @@ def _boundary_mean_fill(rgb: np.ndarray, mirror_mask: np.ndarray, dilate_px: int
     return filled
 
 
+def _sid_seed(seed: int, sample_id: str) -> int:
+    """sample_id is a plain integer for Mirror3D-NYU but an arbitrary scene name for Booster;
+    this works for either."""
+    import zlib
+    return seed + zlib.crc32(sample_id.encode())
+
+
 def _iter_split_samples(dataset: str, split: str):
     index_path = PROCESSED_DIR / dataset / split / "index.csv"
     with open(index_path) as f:
@@ -139,23 +147,42 @@ def _load_sample(dataset: str, split: str, sample_id: str):
     rgb = np.array(Image.open(base / "rgb" / f"{sample_id}.png").convert("RGB"))
     depth = np.load(base / "depth" / f"{sample_id}.npz")["depth"]
     mask = np.array(Image.open(base / "mask" / f"{sample_id}.png")) > 0
-    return rgb, depth, mask
+    instance_path = base / "instance" / f"{sample_id}.png"
+    instance_ids = np.array(Image.open(instance_path)) if instance_path.exists() else None
+    return rgb, depth, mask, instance_ids
+
+
+def make_planefit_postprocess(cfg: Config):
+    """B1p (PLAN.md Phase 8): the same plane-fit algorithm used for training pseudo-labels
+    (mirrordepth/planefit.py), applied at test time with the ground-truth mirror mask instead
+    of a predicted one -- the real oracle for mask-based methods, since B1's color fill can
+    make a large mirror read as a near object (PLAN.md section 1, problem 2)."""
+    def postprocess(pred_disp: np.ndarray, mirror_mask: np.ndarray, instance_ids, seed: int):
+        virtual_disp, _reliability, stats = planefit.make_plane_fit_label(
+            pred_disp.astype(np.float32), mirror_mask, instance_ids, cfg.pseudolabel, seed)
+        return virtual_disp.astype(np.float64), stats
+    return postprocess
 
 
 def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, device: str,
-                   fill_fn, seed: int) -> tuple[list[dict], dict]:
+                   fill_fn, seed: int, postprocess_fn=None) -> tuple[list[dict], dict]:
     preds_dir = RUNS_DIR / exp_name / "preds"
     preds_dir.mkdir(parents=True, exist_ok=True)
+    planefit_stats_rows = []
 
     rows = []
     for row in _iter_split_samples(dataset, split):
         sid = row["sample_id"]
-        rgb, gt_depth, mirror_mask = _load_sample(dataset, split, sid)
+        rgb, gt_depth, mirror_mask, instance_ids = _load_sample(dataset, split, sid)
         fx, fy, cx, cy = float(row["fx"]), float(row["fy"]), float(row["cx"]), float(row["cy"])
 
         input_rgb = fill_fn(rgb, mirror_mask) if fill_fn is not None else rgb
         pred_disp_t = infer_disparity(model, processor, Image.fromarray(input_rgb), device)
         pred_disp = pred_disp_t.numpy().astype(np.float64)
+        if postprocess_fn is not None:
+            pred_disp, instance_stats = postprocess_fn(pred_disp, mirror_mask, instance_ids, _sid_seed(seed, sid))
+            for s in instance_stats:
+                planefit_stats_rows.append({"sample_id": sid, **s})
 
         valid_all = gt_depth > 0
         depth_pred, a, b = align_and_convert_to_depth(pred_disp, gt_depth, valid_all)
@@ -192,10 +219,20 @@ def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, dev
         "all": _agg(rows, "all"),
         "planarity_mean_m": float(np.mean(planarity_vals)) if planarity_vals else None,
     }
+    if planefit_stats_rows:
+        n_reliable = sum(1 for s in planefit_stats_rows if s["reliable"])
+        summary["planefit_reliable_instances"] = n_reliable
+        summary["planefit_total_instances"] = len(planefit_stats_rows)
+        stats_path = preds_dir.parent / f"planefit_stats_{dataset}_{split}.csv"
+        with open(stats_path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(planefit_stats_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(planefit_stats_rows)
     return rows, summary
 
 
-def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, fill_fn, force: bool) -> dict:
+def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, fill_fn, force: bool,
+                     postprocess_fn=None) -> dict:
     # Deliberately not using utils.is_stamped/write_stamp's DONE.json here: for a trained
     # experiment, train.py already writes runs/<exp>/DONE.json for ITS OWN stamp, and reusing
     # that file for evaluation's stamp too would make this step wrongly see training's stamp
@@ -216,7 +253,8 @@ def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, f
     # backward compatibility with report.py/plots.py). test_dataset (booster) has no val split.
     datasets = [(cfg.data.datasets[0], "val"), (cfg.data.datasets[0], "test"), (cfg.data.test_dataset, "test")]
     for dataset, split in datasets:
-        rows, summary = _eval_dataset(exp_name, dataset, split, model, processor, device, fill_fn, cfg.seed)
+        rows, summary = _eval_dataset(exp_name, dataset, split, model, processor, device, fill_fn, cfg.seed,
+                                       postprocess_fn=postprocess_fn)
         for r in rows:
             r["split"] = split
         all_rows.extend(rows)
@@ -249,6 +287,8 @@ def run_baselines(cfg: Config, force: bool = False) -> None:
 
     _run_experiment("B0", cfg, teacher, processor, device, fill_fn=None, force=force)
     _run_experiment("B1", cfg, teacher, processor, device, fill_fn=_boundary_mean_fill, force=force)
+    _run_experiment("B1p", cfg, teacher, processor, device, fill_fn=None, force=force,
+                    postprocess_fn=make_planefit_postprocess(cfg))
 
 
 def run(cfg: Config, force: bool = False) -> None:
