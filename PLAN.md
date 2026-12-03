@@ -1,207 +1,163 @@
-# PLAN.md: Mirror-aware monocular depth (CS 543 project, advanced version)
+# PLAN.md (v2): Mirror-aware monocular depth — fixing the study
 
-You are Claude Code working in this repository. Read this whole file before doing anything. Follow the phases in order, and stop at every **STOP** marker to report to me before continuing.
+You are Claude Code working in the existing `mirrordepth` repository. Phases 0–6 of the first plan are done. This file replaces the old PLAN.md. Read all of it before doing anything, follow the phases in order, and stop at every **STOP** marker.
 
-## 1. Goal
+## 1. Where we are, and what went wrong
 
-Our CS 543 project (`legacy/main.py`) fixed mirror depth with a two-step pipeline. First, SAM 3 segments the mirror. Then the mirror region is filled with the mean color of its boundary, and Depth Anything V2 (DAv2) runs on the filled image.
+The pipeline runs end to end, but the results don't test the idea. A review found three problems:
 
-The new goal is to **remove SAM at inference time**. We fine-tune the DAv2 encoder with LoRA adapters so that it predicts the depth of the mirror *surface* (a flat plane), not the reflected scene behind it, from a plain RGB image. Mirror masks are used only during training, as guidance.
+1. **The trained models barely trained.** With 57 training images and batch size 8, each run had about 160 optimizer steps, and warm-up took half of them. For E1 and E3, the best checkpoint was chosen at epoch 0, which is essentially untouched DAv2. That's why E1, E3 and every ablation match B0 to two or three decimals.
+2. **The color-fill pseudo-labels are wrong for large mirrors.** Mirror3D-NYU mirrors are big wall and bathroom mirrors. A large flat-colored region looks like a big object close to the camera, so the "virtual" label puts the mirror nearer than objects in front of it (see rows 739 and 1269 of `results/figures/pseudolabels.png`). The same issue makes B1 a weak "upper bound" on NYU. On Booster, where mirrors are smaller, B1 halves the mirror error, so the trick itself works on small mirrors.
+3. **Possible ground-truth issue.** `data.py` reads the `depths` field of `nyu_depth_v2_labeled.mat`. In the official release that field is hole-filled depth; raw sensor depth is `rawDepths`. Mirror3D's delta corrections are defined relative to raw sensor depth. DAv2's non-mirror AbsRel on NYU (0.13) is also higher than expected.
 
-The final deliverable is one command that downloads data, builds the baselines, trains, evaluates, and writes a results report, plus a clean public-ready repository.
+The fixes, in order: verify the ground truth, replace color-fill labels with **plane-fit labels**, train by **steps** with proper checkpoint selection, add a **learning sanity test**, and only then **add more training data**.
 
-Related work we are building on (cite it in the README; do not claim the idea as new):
-- Depth4ToM: Costanzino et al., "Learning Depth Estimation for Transparent and Mirror Surfaces", ICCV 2023 (arXiv:2307.15052). Pseudo-labels are made by painting mirror regions with flat colors, and the network is fine-tuned on them.
-- Zhang et al., "Towards Robust Monocular Depth Estimation in Non-Lambertian Surfaces", 2024 (arXiv:2408.06083). Fine-tunes DAv2 for mirrors and transparent surfaces.
-- Mirror3D: Tan et al., CVPR 2021 (arXiv:2106.06629). Dataset with mirror masks and corrected mirror depth.
-- Depth Anything V2: Yang et al., 2024 (arXiv:2406.09414).
+The current README's explanation ("the bottleneck is the training set") is not supported and must be rewritten at the end from the new results.
 
-## 2. House rules: one process, no mess
+## 2. House rules (unchanged unless noted)
 
-These rules are as important as the results. If one of them is hard to follow, stop and ask me; do not quietly break it.
+1. **One entry point.** Everything runs through `python -m mirrordepth <stage> --config <file>`. New: `python -m mirrordepth study --study configs/study.yaml` runs every experiment listed in that file, in order, in **one Python process**, skipping finished stages via the `DONE.json` stamps. No shell loops, no `nohup`, no background jobs, no parallel training processes.
+2. **Resumable and idempotent.** Unchanged: stamps per stage, `last.pt` resume, `--force <stage>`.
+3. **Everything stays inside the repository.** Caches in `./.cache/`; nothing written outside the repository.
+4. **Folder layout.** As before, plus `.claude/agents/` (the subagents in section 9, git-ignored) and `configs/study.yaml`. No other new top-level files or folders.
+5. **No leftovers.** No scratch scripts, no copies, no extra notebooks. `git status` must show only intentional changes at the end of each phase.
+6. **Environment.** Keep the existing conda environment `github_projects` and the interpreter-by-full-path setup from Phase 0 (accepted deviation from the old rule 6). But the **README must give generic instructions** (`python -m venv .venv && pip install -r requirements.txt`), with no machine-specific paths.
+7. **Logging, temp files, git, disk:** unchanged. One commit per phase. Don't push.
+8. **Old results.** Move the current `runs/` experiments to `runs/_v1/` (git-ignored) instead of deleting them, so we can compare. Don't report v1 numbers in the new README except one line saying the first version was undertrained.
 
-1. **One entry point.** Everything runs through `python -m mirrordepth <stage> --config configs/default.yaml`, and `python -m mirrordepth all` runs every stage in order inside **one Python process**. No shell-script chains, no `nohup`, no background jobs, no second training process. DataLoader workers are allowed: they are children of the main process and exit with it.
-2. **Resumable and idempotent.** Each stage writes a `DONE.json` stamp (config hash, timestamp, key numbers) to its output folder. When a stage is rerun with the same config, it skips if the stamp matches. Training saves `last.pt` every epoch and resumes from it automatically. `--force <stage>` reruns a stage.
-3. **Everything stays inside the repository.** Set these at the very top of `mirrordepth/__main__.py`, before importing torch or transformers:
-   `HF_HOME=./.cache/hf`, `TORCH_HOME=./.cache/torch`, `MPLCONFIGDIR=./.cache/mpl`, `TMPDIR=./.cache/tmp`.
-   Nothing gets written to `~`, `/tmp`, or anywhere else outside the repository.
-4. **Fixed folder layout.** Do not create top-level files or folders other than these:
-   ```
-   mirrordepth/        package: __main__.py, config.py, data.py, models.py, losses.py,
-                       pseudolabel.py, train.py, evaluate.py, report.py, plots.py, utils.py
-   notebooks/          figures.ipynb only (see section 7.1)
-   configs/            default.yaml and one yaml per experiment
-   legacy/             main.py from the original CS 543 project, unchanged
-   tests/              small pytest checks (run on 4 images, CPU-friendly)
-   data/               raw/ and processed/ (git-ignored)
-   runs/<exp_name>/    checkpoints/, preds/, metrics.json, log.txt, DONE.json (git-ignored)
-   results/            final tables (.csv, .md); results/figures/ holds README figures (committed)
-   .cache/             all caches (git-ignored)
-   README.md  PLAN.md  pyproject.toml  requirements.txt  .gitignore  LICENSE
-   ```
-5. **No leftovers.** No scratch scripts in the repository root, no `test2.py`, `debug.ipynb`, `final_v3`, or copies of files. If you need a quick experiment, write it in `tests/` or delete it before the phase ends. The only notebook allowed is `notebooks/figures.ipynb`. At the end of every phase, run `git status`; it must show only intentional changes.
-6. **One environment.** Use a local `.venv` (`python -m venv .venv`), and install with `pip install -r requirements.txt` only. No global installs, no conda, no `sudo`.
-7. **One log per run.** Use Python `logging` to write to both the console and `runs/<exp>/log.txt`. No `print` statements left in library code. Show progress with `tqdm`.
-8. **Temporary files** go in `runs/<exp>/tmp/` and are deleted when the stage finishes. Intermediate pseudo-labels are stored once, as compressed `.npz` under `data/processed/`; there are no duplicate copies.
-9. **Git.** Make one commit per finished phase, with a clear message. Never commit data, checkpoints, `.cache/`, or `runs/`. Do not push; I will push.
-10. **Disk budget.** Keep the whole repository, including data, under 60 GB. Keep only `best.pt` and `last.pt` per experiment.
+## 3. Phase 7 — Ground-truth check (small, do first)
 
-## 3. Hardware and software
+1. Read Mirror3D's reference scripts (`mirror3d/utils/export_mat_image.py` and `mirror3d/dataset/gen_refinedD_from_delta.py` in https://github.com/3dlg-hcvc/mirror3d) and find which `.mat` field the raw depth comes from (`depths` or `rawDepths`) and how the delta is applied.
+2. If our `data.py` differs, fix it and reprocess Mirror3D-NYU (`--force data`).
+3. Check the RGB/depth crop and orientation: overlay depth edges on RGB for 4 images and save the figure to `runs/_checks/nyu_alignment.png`.
+4. Rerun B0 and B1 on val and test.
 
-- One NVIDIA RTX 4090 (24 GB), Linux, Python 3.10+.
-- Use mixed precision (bf16 autocast). Seed everything from the config (default 42), and log the seed.
-- Models: load DAv2 through Hugging Face `transformers` (`depth-anything/Depth-Anything-V2-Small-hf`, plus `-Base-hf` for one ablation). Use `peft` for LoRA. Do not vendor the original DAv2 repository.
-- Licenses: DAv2-Small is Apache-2.0; Base and Large are CC-BY-NC-4.0, which is fine for a course project. Say this in the README.
-- `requirements.txt`: torch, torchvision, transformers, peft, accelerate, numpy, scipy, opencv-python, pillow, h5py, pyyaml, tqdm, matplotlib, pandas, pytest, jupyter, nbconvert. Pin versions after the first working install.
+**STOP:** report the depth field Mirror3D uses vs ours, B0/B1 numbers before and after, and the alignment figure. Then run the **experiment-auditor** subagent (section 9) on this phase and include its report.
 
-## 4. Data
+## 4. Phase 8 — Plane-fit pseudo-labels
 
-**Primary: Mirror3D, NYUv2 subset.** It has mirror instance masks and *refined* depth, in which mirror pixels hold the depth of the mirror plane.
-- Read the official Mirror3D project page and GitHub repository (https://3dlg-hcvc.github.io/mirror3d/) to find the current download instructions for the NYUv2 annotations and the matching NYUv2 RGB/depth frames. Do not guess URLs. If a download needs registration, a license form, or a login, **STOP** and tell me exactly what to do.
-- Use the official Mirror3D train/val/test split. Never tune anything on the test split.
-- Skip the Matterport3D and ScanNet parts. They need signed terms of use, and NYUv2 is enough for this project.
+**Idea.** For a flat surface, disparity (inverse depth) is exactly linear in pixel coordinates: `disp(u, v) = a·u + b·v + c`. This still holds after DAv2's unknown scale and shift. A mirror is flat and usually coplanar with the wall or frame around it, so we can label the mirror by fitting that plane to the teacher's disparity *just outside* the mirror, which DAv2 predicts well, and extending it inside.
 
-**Held-out test: Booster** (Ramirez et al., CVPR 2022): indoor scenes with mirrors and glass, with dense ground truth and mirror/transparent masks.
-- Find the official download. If the test-split labels are withheld, evaluate on the labeled split, use it for testing only, and say so in the README. If it needs registration, **STOP** and tell me.
-- Evaluate only on pixels labeled as mirror/specular plus the rest of the image (report both separately). Downsample to a manageable size (longest side 1024) and document this.
+**Algorithm** (`pseudolabel.method: plane_fit`), per image:
+1. Run the frozen teacher once on the **original** image to get `D` (disparity).
+2. Split the mask into mirror instances: use Mirror3D instance IDs where available (keep them in a new `instance/` folder during data processing); otherwise use connected components (drop components under 0.5% of the image).
+3. For each instance, take a ring: `dilate(mask, r_out) − dilate(mask, r_in)`, defaults `r_in = 8 px`, `r_out = 24 px` at the processed resolution. Remove ring pixels belonging to other mirror instances or outside the image.
+4. Fit `a·u + b·v + c` to `D` on the ring with RANSAC (inlier threshold 2% of the ring's median disparity, 500 iterations), then refit on inliers by least squares.
+5. **Quality checks.** Mark the instance as *unreliable* if any of these hold: fewer than 300 inliers, inlier ratio below 0.5, the ring covers less than 25% of the mask's perimeter (big mirrors cut off by the image border), or the fitted plane gives non-positive disparity anywhere inside the mask.
+6. Label: inside reliable instances use the plane; outside all mirrors use `D`. Unreliable instances get **zero loss weight** inside the mask, not a bad label.
+7. Save the label, a per-pixel weight map, and per-instance fit statistics (inliers, ratio, residual, reliable flag) to `.npz`, plus a summary CSV.
 
-**Optional, only if Phase 5 says so: MSD** (Mirror Segmentation Dataset, Yang et al., ICCV 2019). It has many mirror images with masks but no depth; we would use it only for extra pseudo-labeled training images.
+**New baseline B1p:** the same plane fit at test time, using **ground-truth masks**. This is the real oracle for mask-based methods.
 
-`data.py` turns each dataset into the same format under `data/processed/<dataset>/<split>/`: `rgb/*.png`, `depth/*.npz` (metres, float32, 0 = invalid), and `mask/*.png` (255 = mirror). It also writes one `index.csv` per split. Write one `tests/test_data.py` that checks shapes, value ranges, and that the masks line up with the images on 4 samples, and saves one overlay figure to `runs/_checks/` for me to look at.
+**Keep the old color-fill labels** as `pseudolabel.method: color_fill`, for one comparison experiment.
 
-**STOP after Phase 1** (data ready). Report the image counts per split, the mirror pixel fraction, and the overlay figure.
+**Figure update:** `pseudolabels.png` gets columns RGB with ring overlay, teacher on original, color-fill label, plane-fit label, and ground truth. Use the same 3 images as before (739, 664, 1269) plus 2 more. Mark unreliable instances with a hatched overlay.
 
-## 5. Method
+**STOP:** report B1p vs B0 vs B1 on NYU val/test and Booster, the share of reliable instances, and the new pseudo-label figure. Run the **figure-reviewer** and **experiment-auditor** subagents and include their reports. If B1p is not clearly better than B0 on NYU mirror AbsRel, do not continue; explain what you see.
 
-DAv2 predicts *relative inverse depth* (disparity up to scale and shift), so all training and evaluation work up to an unknown scale and shift.
+## 5. Phase 9 — Training that actually trains
 
-### 5.1 Baselines (no training)
-- **B0 — DAv2 zero-shot:** the plain model.
-- **B1 — oracle-mask fill:** our old pipeline, but with ground-truth masks instead of SAM. Fill the mirror with the boundary mean color, then run DAv2. This is an upper bound for any mask-based method and replaces SAM, so we don't need SAM 3 installed.
-- **B2 — legacy SAM pipeline (optional):** run `legacy/main.py` only if SAM 3 is already available on this machine. Otherwise skip it and say so. Do not spend more than 30 minutes setting it up.
+Change `train.py` and the configs:
 
-### 5.2 Pseudo-labels (Depth4ToM-style, masks used offline only)
-For each training image:
-1. Make N = 5 copies of the image, each with the mirror region filled with a different random uniform color, plus one copy with mid-gray.
-2. Run the frozen DAv2 teacher (same size as the student) on all copies.
-3. Take the per-pixel median of the predictions. This is the "virtual" disparity, in which the mirror looks like an opaque flat surface.
-4. Save it as `.npz` next to the processed data, with a config hash in the filename so it is regenerated only if the settings change.
+1. **Train by steps.** `train.total_steps` (default 3000), `warmup_steps` 100, cosine decay to 10% of peak. Epochs are derived, not set. Drop `epochs` from configs.
+2. **Validate every 100 steps** on Mirror3D-NYU val. Choose the best checkpoint by val mirror AbsRel, **excluding step 0**. Log `step`, not `epoch`, in `history.csv`, and record the chosen step in `DONE.json`.
+3. Log the number of trainable parameters and, at the first validation, the mean absolute change in the student's output vs the teacher's on val images (it must be greater than 0).
+4. **Learning sanity test** (`tests/test_can_overfit.py`, GPU, marked `slow`): train on 4 NYU images for 300 steps with plane-fit labels and no distillation. Training loss must drop by at least 70%, and the student's prediction on those 4 images must move clearly toward the label. If this fails, the training loop is broken; fix it before anything else.
+5. **Baseline-match guard:** after evaluating any trained experiment, if every mirror metric is within 0.003 of B0, write `"warning": "model output ~ B0"` into `metrics.json` and print it in the report. Never present such a result as a method outcome without that warning.
 
-### 5.3 Student model
-- DAv2 encoder (ViT) with **LoRA** on the attention `query`/`value` projections. Default rank 16, alpha 16, dropout 0.05. The DPT decoder head is also trainable. All other weights are frozen.
-- Optional auxiliary head (experiment E4): a small 2-layer conv head on encoder features that predicts the mirror mask. It is used only as a training signal and ignored at test time.
+Then run, on Mirror3D-NYU train only:
 
-### 5.4 Losses
-- **Scale- and shift-invariant (SSI) loss** in disparity space (MiDaS-style: solve for scale and shift by least squares per image, then L1), applied to the pseudo-label or ground truth.
-- **Mirror weighting:** pixels inside the mirror get weight `w_mirror` (default 5.0); everything else gets 1.0.
-- **Keep-what-works distillation:** outside the mirror, an L1 loss toward the frozen teacher's prediction on the *original* image (weight 0.5), so the model doesn't get worse on normal regions.
-- **Gradient matching loss** (multi-scale, as in MiDaS) with weight 0.5, to keep edges sharp.
-- E4 only: BCE + Dice for the mask head, with weight 0.2.
-
-### 5.5 Training defaults
-AdamW, learning rate 1e-4 for LoRA and head, weight decay 0.01, cosine schedule with 500 warm-up steps, 20 epochs, batch size 8, input 518×518 (random crop + horizontal flip + light color jitter; no color jitter inside the mirror). Pick the best checkpoint by mirror-region AbsRel on **val**. Log one row per epoch to `runs/<exp>/history.csv` (epoch, train loss and each loss term, val AbsRel and δ<1.05 on mirror and non-mirror pixels, learning rate, time), because the figures need it.
-
-### 5.6 Experiments
-| ID | Training signal | Notes |
+| ID | Labels | Notes |
 |---|---|---|
-| E1 | pseudo-labels (5.2) | the main mask-free model |
-| E2 | Mirror3D refined ground-truth depth | supervised, with scale/shift-invariant loss |
-| E3 | pseudo-labels + ground truth (sum of both losses) | |
-| E4 | E3 + auxiliary mask head | does extra guidance help? |
-| A1 | E1/E3 best with LoRA rank 4 / 8 / 32 | ablation |
-| A2 | E1/E3 best with `w_mirror` = 1 / 10 | ablation |
-| A3 | best config on DAv2-Base | only if time allows |
+| E1c | color-fill pseudo-labels | old label type, new training |
+| E1p | plane-fit pseudo-labels | new label type |
+| E2 | Mirror3D ground-truth depth | supervised |
 
-Run E1 first, then **STOP** and report its numbers against B0 and B1 before running the rest.
+**STOP:** report E1c, E1p, E2 against B0, B1, B1p, with training curves. Run the **experiment-auditor** and include its report.
 
-## 6. Evaluation
+## 6. Phase 10 — More training data
 
-For each prediction:
-1. Align it to ground truth with least-squares scale and shift **in disparity space**, using valid pixels of the whole image (not just the mirror, so the mirror can't cheat).
-2. Convert to depth, and clip to the valid range of the dataset.
-3. Compute these metrics on three pixel sets: **mirror**, **non-mirror**, and **all**:
-   AbsRel, RMSE, δ < 1.25, and δ < 1.05 (the stricter threshold Booster uses).
+Only start this phase if E1p moved clearly away from B0 in Phase 9 (better or worse, but not identical).
 
-Also compute a **planarity score** for mirrors: back-project mirror pixels to 3D with the camera intrinsics, fit a plane with RANSAC, and report the mean distance of points to the plane (lower means flatter).
+**Datasets (masks only; they have no depth, which plane-fit labels don't need):**
+- **PMD** (Progressive Mirror Detection, Lin et al., CVPR 2020): about 5,000 training images with mirror masks.
+- **MSD** (Mirror Segmentation Dataset, Yang et al., ICCV 2019): about 3,000 training images with mirror masks.
 
-Save per-image metrics to `runs/<exp>/metrics_per_image.csv` (including each image's mirror pixel fraction) and averages to `runs/<exp>/metrics.json`. Save test predictions as float16 `.npz` in `runs/<exp>/preds/` so figures never need the GPU. Report both datasets separately. Run on the test split once per experiment at the end, not repeatedly during development.
+Rules:
+- Find the official downloads from the papers' project pages or GitHub. If a dataset needs a form, a login, or emailing the authors, **STOP** and tell me exactly what to do.
+- Use their **train splits only** for training. They are never used for evaluation.
+- **Leakage check:** PMD collects images from existing datasets, which may include NYUv2. Compute perceptual hashes (e.g. `imagehash.phash`) of every PMD/MSD training image and every Mirror3D-NYU val/test image and Booster image, and remove training images within Hamming distance 6 of any evaluation image. Report how many were removed.
+- Resize to the same processing resolution as NYU; store in `data/processed/pmd/train/` and `data/processed/msd/train/` with the same format (rgb, mask, instance, no depth).
+- Their images may not be redistributed: never put PMD or MSD photos in committed figures.
+- Generate plane-fit pseudo-labels for them (Phase 8 code, unchanged).
+- Mix datasets with sampling weights in config (default: NYU 0.2, PMD 0.5, MSD 0.3 per batch) so the small NYU set isn't drowned out.
 
-Write `tests/test_metrics.py` that checks: a perfect prediction gives AbsRel 0 and δ 1.0, and a prediction off by a known scale/shift is aligned back to 0 error.
+Experiments (`total_steps` 6000 for runs with the extra data):
 
-## 7. Report
-
-`python -m mirrordepth report` writes to `results/`:
-- `main_table.md` and `.csv`: rows B0, B1, (B2), E1–E4; columns grouped by dataset and pixel set.
-- `ablation_table.md`.
-- every figure in section 7.1, under `results/figures/`, by calling the same `plots.py` functions as the notebook.
-
-Then update `README.md`: what the problem is, why mirrors fool depth models, the method (with credit to Depth4ToM), the results tables, the figures from section 7.1, honest limitations, how to run, data download steps, licenses, and credits. The original CS 543 project was done with Yuqi Wen; credit her for `legacy/` and the original idea.
-
-### 7.1 Figures notebook (`notebooks/figures.ipynb`)
-
-This notebook builds every figure for the GitHub README and tells the project's story in order. It is committed **with its outputs**, so GitHub shows the figures when someone opens it.
-
-**Rules**
-- All plotting code lives in `mirrordepth/plots.py`. Both the notebook and `python -m mirrordepth report` call the same functions; there is no copy-pasted plotting code.
-- The notebook only *reads* saved results (`runs/*/metrics*.json`, `metrics_per_image.csv`, `history.csv`, `preds/`, `data/processed/`). No training and no model inference, so it runs on a CPU.
-- Its first cell sets the repository root with relative paths (`Path.cwd().parent` if run from `notebooks/`) and checks that the needed run folders exist, with a clear error message if not.
-- Every figure is saved to `results/figures/` as PNG (200 dpi, about 1600 px wide, for the README) and PDF (for slides or a paper), and shown inline.
-- Each figure gets a short markdown cell above it: what it shows and the one thing to notice.
-
-**Consistent style** (set once in `plots.py`)
-- One colorblind-safe palette, with the same color per method in every figure: B0 gray, B1 blue, B2 light blue, E1 orange, E2 green, E3 purple, E4 red.
-- Depth maps use the `Spectral_r` colormap, with **one shared color range per row**, so methods can be compared fairly. Error maps use `magma` with a fixed range across all figures, plus a colorbar.
-- Mirror boundaries are drawn as a thin white contour from the ground-truth mask on every image panel.
-- Font size at least 11 pt, no chart titles inside figures that repeat the caption, axis labels with units, no gridline clutter, white background (it must also look fine in GitHub dark mode).
-
-**Figures, in notebook order**
-1. **Teaser** (`teaser.png`): 3 test images in columns. Rows: RGB, DAv2 zero-shot, our best model. This is the first image in the README and should make the problem obvious in two seconds.
-2. **Method overview** (`method.png`): a clean diagram drawn with matplotlib boxes and arrows. Training: image + mask → color fills → frozen DAv2 → median → pseudo-label → LoRA student. Test: image → student → depth, with "no mask needed" written clearly. Also write the same diagram as a Mermaid block in the README, since GitHub renders Mermaid natively.
-3. **Pseudo-label examples** (`pseudolabels.png`): 3 training images. Columns: RGB, 2 of the color-filled copies, teacher depth on the original image, the median virtual label.
-4. **Qualitative comparison** (`qualitative.png`): 6 test images. Columns: RGB, ground truth, B0, B1, best model, error map of the best model.
-5. **Top-down point cloud** (`birdseye.png`): for 2 images, back-project depth to 3D and plot a top-down view (x against depth). Mirror points in red, everything else in gray. B0 next to the best model. This shows directly whether the mirror sits *in* the wall or appears as a "room" behind it.
-6. **Main results** (`main_results.png`): grouped bar chart of mirror-region AbsRel (left) and δ<1.05 (right) for every method, one panel group per dataset, with the values written on the bars.
-7. **Trade-off** (`tradeoff.png`): mirror AbsRel against non-mirror AbsRel, one point per experiment, labeled. The best place is the bottom-left corner.
-8. **Training curves** (`training_curves.png`): from `history.csv`, train loss and val mirror AbsRel per epoch for E1–E4, with the chosen checkpoint marked.
-9. **Ablations** (`ablations.png`): mirror AbsRel against LoRA rank, and against `w_mirror`, each with the non-mirror AbsRel on the same axes so the cost is visible.
-10. **Where it helps** (`by_mirror_size.png`): per-image improvement (B0 minus best, mirror AbsRel) against mirror pixel fraction, binned into small, medium and large mirrors, with the count per bin.
-11. **Failure cases** (`failures.png`): the 3 test images where the best model improved least or got worse, in the same layout as figure 4, with a one-line note under each about what went wrong. Honest failures make the repository more credible.
-
-Use only Mirror3D (NYUv2) images in figures with photos. Check Booster's license before using any Booster image; until then, Booster appears only in charts and tables.
-
-The README embeds figures 1, 2 (Mermaid), 4, 5, 6 and 7, and links to the notebook for the rest.
-
-## 8. Phases and checkpoints
-
-| Phase | Work | Stop? |
+| ID | Training data and labels | Question it answers |
 |---|---|---|
-| 0 | Set up the repository skeleton, `.venv`, requirements, `.gitignore`, config system, logging, and env-var cache redirects. Move the old `main.py` into `legacy/`. | no |
-| 1 | Data download and preparation, data tests, overlay figure | **STOP** |
-| 2 | Evaluation code and metric tests; run B0 and B1 (and B2 if possible) | **STOP**: report baseline numbers |
-| 3 | Pseudo-label generation; show 4 examples (RGB, teacher on original, virtual label) | no |
-| 4 | Training loop; run E1 | **STOP**: report E1 vs B0/B1 |
-| 5 | E2–E4 and ablations | no |
-| 6 | Report, figures notebook (section 7.1), README, final cleanup | **STOP**: final summary, with all figures attached |
+| E1p+ | plane-fit labels, NYU + PMD + MSD | does more pseudo-labeled data help? |
+| E3p+ | E1p+ labels + NYU ground truth | do the two signals combine? |
+| E4p+ | E3p+ + auxiliary mask head | does mask guidance help? |
+| S1–S3 | E1p+ with NYU only / NYU+MSD / NYU+MSD+PMD (S3 = E1p+) | **data-scaling curve** |
 
-At each STOP, send me: what was done, the key numbers in a small table, problems you hit, the time each stage took, and the disk usage of `data/` and `runs/`.
+**STOP:** report all results with training curves. Run the **experiment-auditor** and include its report.
 
-## 9. Final cleanup check (Phase 6)
+## 7. Phase 11 — Ablations and robustness
 
-All of these must be true before you say you're done:
-- `git status` is clean after the final commit, and the root has only the files listed in section 2.
-- `python -m mirrordepth all --config configs/default.yaml` runs end to end on a fresh clone, skipping finished stages via the stamps.
-- `pytest -q` passes.
-- `jupyter nbconvert --to notebook --execute --inplace notebooks/figures.ipynb` runs top to bottom with no errors, on CPU, in under 5 minutes.
-- The notebook's saved outputs contain no absolute paths, usernames, or warnings, and the file is under 10 MB.
-- No absolute paths (`/home/...`), usernames, tokens, or API keys anywhere in the repository (`grep -rn "/home/" .` returns nothing outside `.venv` and `.cache`).
-- No data, checkpoints, or Booster images are committed.
-- The README numbers match `results/main_table.csv` exactly.
+On the best of E1p+/E3p+/E4p+ (chosen on **val**, never test):
+- LoRA rank 4 / 16 / 32
+- `w_mirror` 1 / 5
+- ring width (`r_out` 16 / 24 / 40)
+- unreliable instances: zero weight (default) vs plane label anyway
+- A3: DAv2-Base backbone, only if total compute so far is under 10 hours
 
-## 10. What not to do
+**Statistics** for every reported test number: mean over images plus a 95% bootstrap confidence interval (1,000 resamples over images, seeded). For each method vs B0, a paired bootstrap on per-image mirror AbsRel. Report the CI in the tables, and call a difference "clear" only if the paired CI excludes 0.
 
-- Don't use SAM or any segmentation model at inference in E1–E4. The whole point is a mask-free model.
-- Don't tune on the test split or pick checkpoints by test metrics.
-- Don't report a number that doesn't come from a saved `metrics.json`.
+Note in the README that Booster's mask class 3 covers both mirrors **and** transparent glass, so Booster "mirror" numbers include glass.
+
+## 8. Phase 12 — Report, figures, README, cleanup
+
+1. Regenerate all tables and figures (the figures notebook from the old plan, section 7.1, still applies). Add two figures:
+   - `data_scaling.png`: val and test mirror AbsRel against number of training images (S1–S3), with CIs.
+   - `labels_compare.png`: color-fill vs plane-fit labels vs ground truth on 4 NYU images.
+2. Main table: B0, B1, B1p, E1c, E1p, E2, E1p+, E3p+, E4p+, with CIs. Ablation table separately.
+3. **Rewrite the README** from the new results only: what changed from v1 and why (one short paragraph), method with plane-fit labels (credit Depth4ToM for the original color-fill idea), results, honest limitations, generic how-to-run, data download steps, licenses (including PMD/MSD terms), credits to Yuqi Wen for the original CS 543 project.
+4. Run the **figure-reviewer**, **experiment-auditor**, and **repo-hygiene** subagents. Fix everything they mark as a blocker, then run them again.
+
+**STOP:** final summary with the main table, the figures, and all three subagent reports.
+
+## 9. Subagents
+
+Three read-only subagents are defined in `.claude/agents/`. They review work in a **fresh context**, so they don't inherit your assumptions about what the results "should" mean. Rules:
+- Run them exactly where this plan says, using the Task/Agent tool with the subagent's name.
+- Paste their reports **verbatim** into your STOP message, then add your response to each finding (fixed / disagree, with reason).
+- Never edit their findings, and never tell them what conclusion to reach. Give them only the phase number and what changed.
+- Anything they mark **BLOCKER** must be fixed (or explicitly argued against to me) before continuing.
+- Do not use subagents to run training or anything on the GPU. All compute stays in the single main process.
+
+| Subagent | When | What it checks |
+|---|---|---|
+| `experiment-auditor` | every STOP | numbers vs saved files, models that didn't change, checkpoint step, leakage, claims vs evidence |
+| `figure-reviewer` | Phases 8 and 12 | readability, color scales, plausibility of depth and labels |
+| `repo-hygiene` | Phase 12 | layout, leftovers, paths, secrets, sizes, notebook outputs |
+
+## 10. Final checks (Phase 12)
+
+All must be true before you say you're done:
+- `python -m mirrordepth study --study configs/study.yaml` runs end to end, skipping finished stages.
+- `pytest -q` passes (the slow overfit test included, run once with `-m slow`).
+- No experiment in the main table carries the "model output ~ B0" warning without that being stated in the README.
+- Every number in the README matches `results/main_table.csv`, and every claim cites a table or figure.
+- The figures notebook runs top to bottom on CPU with no errors.
+- No machine-specific paths, usernames or tokens anywhere in tracked files.
+- No data, checkpoints, PMD/MSD/Booster images, or `.claude/` committed.
+- All three subagents report no blockers.
+
+## 11. What not to do
+
+- Don't tune or select anything on test sets.
+- Don't add data before Phase 9 shows the model actually moves away from B0.
+- Don't explain a result with a story that wasn't tested. If you don't know why something happened, say so.
 - Don't change the evaluation protocol after seeing results without telling me.
-- Don't download extra datasets or models not listed here without asking.
-- If something fails twice in the same way, stop and explain; don't keep trying random fixes.
+- If something fails twice the same way, stop and explain.

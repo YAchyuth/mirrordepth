@@ -211,13 +211,19 @@ def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, f
 
     all_rows = []
     metrics = {}
-    datasets = [(cfg.data.datasets[0], "test"), (cfg.data.test_dataset, "test")]
+    # Primary dataset (mirror3d_nyu) evaluates on val AND test (Phase 7: val lets us compare
+    # before/after a data fix without touching test; "test" key stays as before for
+    # backward compatibility with report.py/plots.py). test_dataset (booster) has no val split.
+    datasets = [(cfg.data.datasets[0], "val"), (cfg.data.datasets[0], "test"), (cfg.data.test_dataset, "test")]
     for dataset, split in datasets:
         rows, summary = _eval_dataset(exp_name, dataset, split, model, processor, device, fill_fn, cfg.seed)
+        for r in rows:
+            r["split"] = split
         all_rows.extend(rows)
-        metrics[dataset] = summary
-        logger.info("%s / %s: mirror AbsRel=%.4f delta105=%.4f | non-mirror AbsRel=%.4f | planarity=%s m",
-                    exp_name, dataset, summary["mirror"]["AbsRel"] or float("nan"),
+        key = dataset if split == "test" else f"{dataset}_{split}"
+        metrics[key] = summary
+        logger.info("%s / %s (%s): mirror AbsRel=%.4f delta105=%.4f | non-mirror AbsRel=%.4f | planarity=%s m",
+                    exp_name, dataset, split, summary["mirror"]["AbsRel"] or float("nan"),
                     summary["mirror"]["delta105"] or float("nan"),
                     summary["non_mirror"]["AbsRel"] or float("nan"),
                     f"{summary['planarity_mean_m']:.4f}" if summary["planarity_mean_m"] else "n/a")
