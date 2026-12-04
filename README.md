@@ -158,7 +158,7 @@ already matches that config's hash (`--force <stage>` to redo one anyway).
 
 ## Licenses and credits
 
-- Code in this repository: MIT (see `LICENSE`).
+- Code in this repository: no license granted; all rights reserved (not open source).
 - Depth-Anything-V2-Small (used throughout): Apache-2.0. Depth-Anything-V2-Base (ablation A3):
   CC-BY-NC-4.0, fine for this non-commercial course project.
 - Mirror3D annotations: no explicit license stated by the authors; NYUv2 itself carries no

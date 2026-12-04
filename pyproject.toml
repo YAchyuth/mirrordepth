@@ -3,7 +3,6 @@ name = "mirrordepth"
 version = "0.1.0"
 description = "Mirror-aware monocular depth: LoRA-tuned Depth Anything V2 without SAM at inference time."
 requires-python = ">=3.10"
-license = { text = "MIT" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
