@@ -17,18 +17,24 @@ for _p in (os.environ["HF_HOME"], os.environ["TORCH_HOME"], os.environ["MPLCONFI
 import argparse
 import sys
 
+from mirrordepth.stages import STAGES, run_stage
 from mirrordepth.utils import setup_logging
-
-STAGES = ["data", "pseudolabel", "baselines", "train", "evaluate", "report"]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="python -m mirrordepth")
-    parser.add_argument("stage", choices=STAGES + ["all"])
+    parser.add_argument("stage", choices=STAGES + ["all", "study"])
     parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--study", default="configs/study.yaml",
+                         help="for stage=study: yaml listing which experiments/stages to run")
     parser.add_argument("--force", action="append", default=[], metavar="STAGE",
                          help="rerun STAGE even if its DONE.json stamp matches")
     args = parser.parse_args()
+
+    if args.stage == "study":
+        from mirrordepth import study
+        study.run(args.study, force_stages=args.force)
+        return 0
 
     from mirrordepth.config import load_config
 
@@ -38,31 +44,8 @@ def main() -> int:
     for stage in stages:
         logger = setup_logging(stage, cfg)
         logger.info("=== stage: %s ===", stage)
-        _run_stage(stage, cfg, force=stage in args.force)
+        run_stage(stage, cfg, force=stage in args.force)
     return 0
-
-
-def _run_stage(stage: str, cfg, force: bool) -> None:
-    if stage == "data":
-        from mirrordepth import data
-        data.run(cfg, force=force)
-    elif stage == "pseudolabel":
-        from mirrordepth import pseudolabel
-        pseudolabel.run(cfg, force=force)
-    elif stage == "baselines":
-        from mirrordepth import evaluate
-        evaluate.run_baselines(cfg, force=force)
-    elif stage == "train":
-        from mirrordepth import train
-        train.run(cfg, force=force)
-    elif stage == "evaluate":
-        from mirrordepth import evaluate
-        evaluate.run(cfg, force=force)
-    elif stage == "report":
-        from mirrordepth import report
-        report.run(cfg, force=force)
-    else:
-        raise ValueError(f"unknown stage: {stage}")
 
 
 if __name__ == "__main__":

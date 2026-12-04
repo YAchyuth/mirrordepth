@@ -1,0 +1,12 @@
+# PLAN.md v2 house rule 1: `python -m mirrordepth study --study configs/study.yaml` runs every
+# experiment listed here, in order, in one Python process. Each stage is independently
+# resumable/idempotent via its own DONE.json stamp, same as running it standalone.
+#
+# Phase 9 (PLAN.md section 5): E1c (color-fill pseudo-labels), E1p (plane-fit pseudo-labels),
+# E2 (ground truth) -- all on Mirror3D-NYU train only, with the new step-based training loop.
+- config: configs/e1c.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1p.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e2.yaml
+  stages: [train, evaluate]

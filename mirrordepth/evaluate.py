@@ -291,6 +291,40 @@ def run_baselines(cfg: Config, force: bool = False) -> None:
                     postprocess_fn=make_planefit_postprocess(cfg))
 
 
+_BASELINE_MATCH_TOL = 0.003
+_MIRROR_METRIC_KEYS = ["AbsRel", "RMSE", "delta125", "delta105"]
+
+
+def _check_baseline_match(metrics: dict, exp_name: str) -> None:
+    """PLAN.md Phase 9 guard: if every mirror metric is within 0.003 of B0 everywhere, this
+    experiment's checkpoint didn't move from zero-shot -- mutates `metrics` in place with a
+    "warning" key so no downstream table/figure/README can present it as a method result
+    without that caveat."""
+    b0_path = RUNS_DIR / "B0" / "metrics.json"
+    if not b0_path.exists():
+        return
+    with open(b0_path) as f:
+        b0 = json.load(f)
+
+    all_within_tol, any_compared = True, False
+    for key, summary in metrics.items():
+        if key == "_config_hash" or key not in b0 or "mirror" not in summary:
+            continue
+        b0_mirror = b0[key].get("mirror", {})
+        for mk in _MIRROR_METRIC_KEYS:
+            v, b0_v = summary["mirror"].get(mk), b0_mirror.get(mk)
+            if v is None or b0_v is None:
+                continue
+            any_compared = True
+            if abs(v - b0_v) > _BASELINE_MATCH_TOL:
+                all_within_tol = False
+
+    if any_compared and all_within_tol:
+        metrics["warning"] = "model output ~ B0"
+        logger.warning("%s: every mirror metric is within %.3f of B0 -- model output ~ B0",
+                        exp_name, _BASELINE_MATCH_TOL)
+
+
 def run(cfg: Config, force: bool = False) -> None:
     """Evaluate the trained student checkpoint for this experiment (cfg.exp_name)."""
     from mirrordepth import models as models_mod
@@ -299,4 +333,9 @@ def run(cfg: Config, force: bool = False) -> None:
     processor = load_processor(cfg.model.base)
     ckpt_dir = RUNS_DIR / cfg.exp_name / "checkpoints" / "best"
     model = models_mod.load_adapter(cfg, str(ckpt_dir), device)
-    _run_experiment(cfg.exp_name, cfg, model, processor, device, fill_fn=None, force=force)
+    metrics = _run_experiment(cfg.exp_name, cfg, model, processor, device, fill_fn=None, force=force)
+    if cfg.exp_name != "B0":
+        _check_baseline_match(metrics, cfg.exp_name)
+        metrics_path = RUNS_DIR / cfg.exp_name / "metrics.json"
+        with open(metrics_path, "w") as f:
+            json.dump(metrics, f, indent=2)

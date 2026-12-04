@@ -7,3 +7,5 @@ license = { text = "MIT" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: GPU-dependent, trains for real (PLAN.md Phase 9 learning sanity test); run explicitly with `pytest -m slow`"]
+addopts = "-m 'not slow'"

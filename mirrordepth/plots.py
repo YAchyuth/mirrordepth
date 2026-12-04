@@ -379,25 +379,29 @@ def fig_tradeoff(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"), dataset
     return fig
 
 
-def fig_training_curves(exps: list[str] = ("e1", "e2", "e3", "e4")):
-    """8. Training curves: train loss + val mirror AbsRel per epoch, chosen checkpoint marked."""
+def fig_training_curves(exps: list[str] = ("e1c", "e1p", "e2", "e3", "e4")):
+    """8. Training curves: train loss + val mirror AbsRel per step (Phase 9: step-based
+    training, not epochs), chosen checkpoint marked."""
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    any_plotted = False
     for exp in exps:
         hist = load_history(exp)
         if not hist:
             continue
-        epochs = [int(r["epoch"]) for r in hist]
+        any_plotted = True
+        steps = [int(r["step"]) for r in hist]
         train_loss = [float(r["train_total"]) for r in hist]
         val_absrel = [float(r["val_mirror_absrel"]) for r in hist]
         color = method_color(exp.upper())
-        axes[0].plot(epochs, train_loss, color=color, label=exp.upper())
-        axes[1].plot(epochs, val_absrel, color=color, label=exp.upper())
+        axes[0].plot(steps, train_loss, color=color, label=exp.upper())
+        axes[1].plot(steps, val_absrel, color=color, label=exp.upper())
         best_idx = int(np.argmin(val_absrel))
-        axes[1].scatter([epochs[best_idx]], [val_absrel[best_idx]], color=color, marker="*", s=150, zorder=3)
-    axes[0].set_xlabel("epoch"); axes[0].set_ylabel("train loss (total)")
-    axes[1].set_xlabel("epoch"); axes[1].set_ylabel("val mirror AbsRel")
+        axes[1].scatter([steps[best_idx]], [val_absrel[best_idx]], color=color, marker="*", s=150, zorder=3)
+    axes[0].set_xlabel("step"); axes[0].set_ylabel("train loss (total)")
+    axes[1].set_xlabel("step"); axes[1].set_ylabel("val mirror AbsRel")
     axes[0].legend(fontsize=FONT_SIZE - 2)
-    _save(fig, "training_curves")
+    if any_plotted:
+        _save(fig, "training_curves")
     return fig
 
 
