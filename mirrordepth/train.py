@@ -16,8 +16,8 @@ from torch.utils.data import DataLoader, Dataset
 
 from mirrordepth import losses
 from mirrordepth.config import REPO_ROOT, Config, seed_everything
-from mirrordepth.models import (MaskHead, attach_mask_head_hook, load_student, load_teacher,
-                                 trainable_param_count)
+from mirrordepth.models import (MaskHead, attach_mask_head_hook, load_processor, load_student,
+                                 load_teacher, trainable_param_count)
 from mirrordepth.pseudolabel import _pseudolabel_config_hash
 from mirrordepth.utils import run_dir
 
@@ -193,50 +193,47 @@ def _compute_loss(cfg: Config, pred_disp, batch, device, mask_head=None, mask_he
 
 
 @torch.no_grad()
-def _validate(cfg: Config, model, val_loader, device, teacher=None) -> dict:
+def _validate(cfg: Config, model, val_rows: list[dict], processor, device, teacher=None) -> dict:
+    """Full-resolution validation, matching evaluate.py's methodology exactly (aspect-preserving
+    resize via infer_disparity, no crop, align+metrics the same way) -- NOT the training
+    pipeline's resize-and-CENTER-CROP-to-518x518, which for several Mirror3D-NYU val images
+    (608x456) crops the mirror mask out of frame entirely. Checkpoint selection must use the
+    same metric that gets reported, or "best" doesn't mean what it claims to (caught by a
+    subagent audit: the two disagreed by ~0.25-0.3 absolute AbsRel here)."""
+    from mirrordepth.evaluate import align_and_convert_to_depth, compute_metrics
+    from mirrordepth.models import infer_disparity
+
     model.eval()
+    base = PROCESSED_DIR / "mirror3d_nyu" / "val"
     abs_rels_mirror, abs_rels_nonmirror, delta105_mirror = [], [], []
     teacher_diffs = []
-    for batch in val_loader:
-        rgb = batch["rgb"].to(device)
+    for row in val_rows:
+        sid = row["sample_id"]
+        rgb = np.array(Image.open(base / "rgb" / f"{sid}.png").convert("RGB"))
+        mask = np.array(Image.open(base / "mask" / f"{sid}.png")) > 0
+        gt_depth = np.load(base / "depth" / f"{sid}.npz")["depth"].astype(np.float32)
+        valid = gt_depth > 0
+        if valid.sum() == 0:
+            continue
+
+        pil_rgb = Image.fromarray(rgb)
         with torch.autocast(device_type="cuda" if device == "cuda" else "cpu", dtype=torch.bfloat16,
                              enabled=(device == "cuda")):
-            pred_disp = _forward_disp(model, rgb)
+            pred_disp_t = infer_disparity(model, processor, pil_rgb, device)
             if teacher is not None:
-                teacher_disp = _forward_disp(teacher, rgb)
+                teacher_disp_t = infer_disparity(teacher, processor, pil_rgb, device)
         if teacher is not None:
-            teacher_diffs.append((pred_disp.float() - teacher_disp.float()).abs().mean().item())
-        pred_disp = pred_disp.float().cpu().numpy()
-        gt_disp = batch["gt_disp"].numpy()
-        gt_valid = batch["gt_valid"].numpy()
-        mask = batch["mask"].numpy() > 0
+            teacher_diffs.append((pred_disp_t.float() - teacher_disp_t.float()).abs().mean().item())
+        pred_disp = pred_disp_t.numpy().astype(np.float64)
 
-        for i in range(pred_disp.shape[0]):
-            valid = gt_valid[i]
-            if valid.sum() == 0:
-                continue
-            x = pred_disp[i][valid].astype(np.float64)
-            gt_d = np.zeros_like(gt_disp[i])
-            gt_d[valid] = 1.0 / gt_disp[i][valid]
-            A = np.stack([x, np.ones_like(x)], axis=1)
-            sol, *_ = np.linalg.lstsq(A, 1.0 / gt_d[valid], rcond=None)
-            a, b = sol
-            aligned = a * pred_disp[i] + b
-            depth_pred = np.zeros_like(aligned)
-            pos = aligned > 1e-6
-            depth_pred[pos] = 1.0 / aligned[pos]
-            depth_pred = np.clip(depth_pred, 0, 10.0)
-
-            m_mirror = valid & mask[i]
-            m_non = valid & ~mask[i]
-            if m_mirror.sum() > 0:
-                p, g = depth_pred[m_mirror], gt_d[m_mirror]
-                abs_rels_mirror.append(float(np.mean(np.abs(p - g) / g)))
-                ratio = np.maximum(p / g, g / p)
-                delta105_mirror.append(float(np.mean(ratio < 1.05)))
-            if m_non.sum() > 0:
-                p, g = depth_pred[m_non], gt_d[m_non]
-                abs_rels_nonmirror.append(float(np.mean(np.abs(p - g) / g)))
+        depth_pred, _, _ = align_and_convert_to_depth(pred_disp, gt_depth, valid)
+        m_mirror = compute_metrics(depth_pred, gt_depth, valid & mask)
+        m_non = compute_metrics(depth_pred, gt_depth, valid & ~mask)
+        if m_mirror["n_valid"] > 0:
+            abs_rels_mirror.append(m_mirror["AbsRel"])
+            delta105_mirror.append(m_mirror["delta105"])
+        if m_non["n_valid"] > 0:
+            abs_rels_nonmirror.append(m_non["AbsRel"])
     model.train()
     out = {
         "val_mirror_absrel": float(np.mean(abs_rels_mirror)) if abs_rels_mirror else float("nan"),
@@ -270,12 +267,13 @@ def run(cfg: Config, force: bool = False) -> None:
             return
 
     train_ds = MirrorDepthDataset("train", cfg, cfg.train.signal, augment=True)
-    val_ds = MirrorDepthDataset("val", cfg, cfg.train.signal, augment=False)
+    val_rows = MirrorDepthDataset("val", cfg, cfg.train.signal, augment=False).rows  # _validate
+    # reads these images itself, full-resolution -- no cropped val DataLoader needed.
     train_loader = DataLoader(train_ds, batch_size=cfg.train.batch_size, shuffle=True,
                                num_workers=4, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=cfg.train.batch_size, shuffle=False, num_workers=2)
     train_iter = _cycle(train_loader)
 
+    processor = load_processor(cfg.model.base)
     model = load_student(cfg, device)
     trainable, total = trainable_param_count(model)
     logger.info("%s: %.2fM / %.2fM trainable params (%.1f%%)", cfg.exp_name, trainable / 1e6,
@@ -343,7 +341,7 @@ def run(cfg: Config, force: bool = False) -> None:
 
         validate_now = (step + 1) % cfg.train.val_every_steps == 0
         if validate_now:
-            val_metrics = _validate(cfg, model, val_loader, device,
+            val_metrics = _validate(cfg, model, val_rows, processor, device,
                                      teacher=None if first_validation_done else teacher)
             first_validation_done = True
             if "val_student_vs_teacher_absdiff" in val_metrics:

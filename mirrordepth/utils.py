@@ -9,7 +9,10 @@ from typing import Any
 
 from mirrordepth.config import REPO_ROOT, Config
 
-_CONFIGURED_LOGGERS: set[str] = set()
+_CONSOLE_CONFIGURED = False
+_FILE_HANDLER: logging.FileHandler | None = None
+_FILE_HANDLER_PATH: Path | None = None
+_FMT = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
 
 
 def run_dir(cfg: Config) -> Path:
@@ -19,20 +22,30 @@ def run_dir(cfg: Config) -> Path:
 
 
 def setup_logging(stage: str, cfg: Config) -> logging.Logger:
+    """Console handler attached once per process. File handler points at the CURRENT
+    experiment's runs/<exp>/log.txt and is swapped out (not just added to) whenever the target
+    changes -- e.g. across experiments in a single `study` run -- so each experiment's log file
+    actually only contains that experiment's lines, instead of every later experiment's output
+    also landing in whichever experiment's log file was created first in the process."""
+    global _CONSOLE_CONFIGURED, _FILE_HANDLER, _FILE_HANDLER_PATH
     logger = logging.getLogger("mirrordepth")
-    if "mirrordepth" not in _CONFIGURED_LOGGERS:
-        logger.setLevel(logging.INFO)
-        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+    logger.setLevel(logging.INFO)
 
+    if not _CONSOLE_CONFIGURED:
         console = logging.StreamHandler()
-        console.setFormatter(fmt)
+        console.setFormatter(_FMT)
         logger.addHandler(console)
+        _CONSOLE_CONFIGURED = True
 
-        file_handler = logging.FileHandler(run_dir(cfg) / "log.txt")
-        file_handler.setFormatter(fmt)
-        logger.addHandler(file_handler)
-
-        _CONFIGURED_LOGGERS.add("mirrordepth")
+    target = run_dir(cfg) / "log.txt"
+    if target != _FILE_HANDLER_PATH:
+        if _FILE_HANDLER is not None:
+            logger.removeHandler(_FILE_HANDLER)
+            _FILE_HANDLER.close()
+        _FILE_HANDLER = logging.FileHandler(target)
+        _FILE_HANDLER.setFormatter(_FMT)
+        logger.addHandler(_FILE_HANDLER)
+        _FILE_HANDLER_PATH = target
     return logger
 
 
