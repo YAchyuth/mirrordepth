@@ -33,9 +33,9 @@ logger = logging.getLogger("mirrordepth")
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 CHECKS_DIR = REPO_ROOT / "runs" / "_checks"
-COMPARE_SAMPLE_IDS = ["739", "664", "1269", "719"]  # fixed figure samples; 719 is a case where
+COMPARE_SAMPLE_IDS = ["739", "664", "1269", "660"]  # fixed figure samples; 660 is a case where
 # the plane fit actually comes back reliable, so the comparison figure shows both outcomes, not
-# only large/border-cut mirrors where it never had a chance (see Phase 8 STOP discussion).
+# only large mirrors where the ring fit struggles (see Phase 8 STOP discussion).
 
 
 def _pseudolabel_config_hash(cfg: Config) -> str:
@@ -157,6 +157,8 @@ def _save_compare_data(teacher, processor, device: str, cfg: Config, rows: list[
     CHECKS_DIR.mkdir(parents=True, exist_ok=True)
     out_dir = CHECKS_DIR / "pseudolabel_compare"
     out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("*"):
+        stale.unlink()  # this run's sample_ids may differ from a previous run's; never mix caches
 
     for sid in sample_ids:
         rgb = np.array(Image.open(base / "rgb" / f"{sid}.png").convert("RGB"))

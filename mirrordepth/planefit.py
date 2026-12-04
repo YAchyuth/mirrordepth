@@ -66,6 +66,44 @@ def _perimeter_coverage(inst_mask: np.ndarray, ring: np.ndarray, n_sectors: int 
     return len(set(sectors.tolist())) / n_sectors
 
 
+def fit_plane_weighted(disp: np.ndarray, inst_mask: np.ndarray, ring: np.ndarray, decay_px: float) -> dict:
+    """Fits disp(u,v) = a*u + b*v + c on `ring` pixels via WEIGHTED least squares, weight
+    exp(-dist_to_mask/decay_px), dist_to_mask = Euclidean distance transform from the instance
+    mask. This is the method actually used by default (see module docstring note below for why);
+    `fit_plane_ransac` is kept for comparison/ablation.
+
+    Reliability check is the weighted-RMS residual relative to the weighted mean |disparity| on
+    the ring, not RANSAC's inlier ratio -- empirically, on this project's data, RANSAC's binary
+    inlier/outlier split either rejects almost everything (tight threshold) or accepts
+    contaminated fits as "reliable" (loose threshold) with no threshold in between that improves
+    accuracy (see PLAN.md Phase 8 STOP discussion). The distance-decayed weighting instead lets
+    every ring pixel contribute, just less as it gets farther from the mirror (and more likely to
+    have crossed onto a different, non-coplanar surface -- a countertop below a bathroom mirror,
+    for instance), which empirically fits better even when the whole ring is heterogeneous.
+    """
+    ys, xs = np.nonzero(ring)
+    n = len(ys)
+    if n < 10:
+        return {"ok": False, "n_ring": int(n)}
+    dist = cv2.distanceTransform((~inst_mask).astype(np.uint8), cv2.DIST_L2, 5)
+    w = np.exp(-dist[ys, xs] / decay_px)
+    sw = np.sqrt(w)
+
+    u, v = xs.astype(np.float64), ys.astype(np.float64)
+    d = disp[ys, xs].astype(np.float64)
+    A = np.stack([u, v, np.ones_like(u)], axis=1)
+    coef, *_ = np.linalg.lstsq(A * sw[:, None], d * sw, rcond=None)
+
+    resid = A @ coef - d
+    w_rms = float(np.sqrt(np.sum(w * resid ** 2) / np.sum(w)))
+    w_mean_abs = float(np.sum(w * np.abs(d)) / np.sum(w))
+    return {
+        "ok": True, "a": float(coef[0]), "b": float(coef[1]), "c": float(coef[2]),
+        "n_ring": int(n), "weighted_rms": w_rms,
+        "relative_rms": w_rms / max(w_mean_abs, 1e-6),
+    }
+
+
 def fit_plane_ransac(disp: np.ndarray, ring: np.ndarray, inlier_frac: float, iters: int,
                       rng: np.random.RandomState) -> dict:
     """Fits disp(u,v) = a*u + b*v + c on `ring` pixels via RANSAC (3-point minimal sample,
@@ -117,10 +155,17 @@ def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instan
     normally, 0 = unreliable instance: keep the pixel inside the loss's mirror region but give
     it zero weight rather than a fabricated bad label) + per-instance fit diagnostics.
 
-    `pf_cfg` is `cfg.pseudolabel` (needs ring_r_in, ring_r_out, ransac_inlier_frac,
-    ransac_iters, min_inliers, min_inlier_ratio, min_perimeter_coverage, min_instance_area_frac).
+    `pf_cfg.fit_method` selects the fitting method: "weighted" (default; see
+    `fit_plane_weighted`'s docstring for why) or "ransac" (PLAN.md section 4's original spec,
+    kept for comparison -- empirically worse on this project's data, see PLAN.md Phase 8 STOP).
+    `pf_cfg` is `cfg.pseudolabel` (needs ring_r_in, ring_r_out, min_instance_area_frac, plus
+    weighted_decay_px/max_relative_rms for "weighted" or ransac_inlier_frac/ransac_iters/
+    min_inliers/min_inlier_ratio for "ransac"; min_perimeter_coverage is always computed and
+    reported as a diagnostic for both methods, but only gates reliability for "ransac" --
+    empirically it does not predict fit quality here, see PLAN.md Phase 8 STOP discussion).
     """
     rng = np.random.RandomState(seed)
+    fit_method = getattr(pf_cfg, "fit_method", "weighted")
     virtual_disp = teacher_orig_disp.copy()
     reliability = np.ones(mask.shape, dtype=np.float32)
 
@@ -129,18 +174,28 @@ def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instan
     for inst_idx, inst_mask in enumerate(instances):
         other = mask & ~inst_mask
         ring = _ring_for_instance(inst_mask, other, pf_cfg.ring_r_in, pf_cfg.ring_r_out)
-        fit = fit_plane_ransac(teacher_orig_disp, ring, pf_cfg.ransac_inlier_frac, pf_cfg.ransac_iters, rng)
         perim_cov = _perimeter_coverage(inst_mask, ring)
 
-        reliable, reason = fit.get("ok", False), None
-        if not reliable:
-            reason = "ransac_failed"
-        elif fit["n_inliers"] < pf_cfg.min_inliers:
-            reliable, reason = False, "too_few_inliers"
-        elif fit["inlier_ratio"] < pf_cfg.min_inlier_ratio:
-            reliable, reason = False, "low_inlier_ratio"
-        elif perim_cov < pf_cfg.min_perimeter_coverage:
-            reliable, reason = False, "low_perimeter_coverage"
+        if fit_method == "weighted":
+            fit = fit_plane_weighted(teacher_orig_disp, inst_mask, ring, pf_cfg.weighted_decay_px)
+            reliable, reason = fit.get("ok", False), None
+            if not reliable:
+                reason = "too_few_ring_px"
+            elif fit["relative_rms"] > pf_cfg.max_relative_rms:
+                reliable, reason = False, "high_relative_rms"
+        elif fit_method == "ransac":
+            fit = fit_plane_ransac(teacher_orig_disp, ring, pf_cfg.ransac_inlier_frac, pf_cfg.ransac_iters, rng)
+            reliable, reason = fit.get("ok", False), None
+            if not reliable:
+                reason = "ransac_failed"
+            elif fit["n_inliers"] < pf_cfg.min_inliers:
+                reliable, reason = False, "too_few_inliers"
+            elif fit["inlier_ratio"] < pf_cfg.min_inlier_ratio:
+                reliable, reason = False, "low_inlier_ratio"
+            elif perim_cov < pf_cfg.min_perimeter_coverage:
+                reliable, reason = False, "low_perimeter_coverage"
+        else:
+            raise ValueError(f"unknown pseudolabel.fit_method: {fit_method}")
 
         ys, xs = np.nonzero(inst_mask)
         if reliable:
@@ -154,9 +209,9 @@ def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instan
             reliability[inst_mask] = 0.0
 
         stats.append({
-            "instance_idx": inst_idx, "n_pixels": int(inst_mask.sum()),
-            "n_ring": fit.get("n_ring", 0), "n_inliers": fit.get("n_inliers", 0),
-            "inlier_ratio": fit.get("inlier_ratio", 0.0), "perimeter_coverage": perim_cov,
-            "residual": fit.get("residual"), "reliable": reliable, "reason": reason,
+            "instance_idx": inst_idx, "n_pixels": int(inst_mask.sum()), "fit_method": fit_method,
+            "n_ring": fit.get("n_ring", 0), "n_inliers": fit.get("n_inliers"),
+            "inlier_ratio": fit.get("inlier_ratio"), "relative_rms": fit.get("relative_rms"),
+            "perimeter_coverage": perim_cov, "reliable": reliable, "reason": reason,
         })
     return virtual_disp, reliability, stats
