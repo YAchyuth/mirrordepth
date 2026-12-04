@@ -1,5 +1,7 @@
 # Mirror-aware monocular depth
 
+> **Work in progress:** the results below are from v1 and are being redone (see PLAN.md).
+
 Monocular depth models are reliably fooled by mirrors: a mirror is a flat surface, but a depth
 model sees the reflection in it and predicts depth as if it were looking *through* the mirror into
 the room beyond. Our [CS 543](legacy/) project (with Yuqi Wen) fixed this with a two-step pipeline:
