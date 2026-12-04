@@ -1,0 +1,62 @@
+# PLAN.md Phase 9b: E1c re-run with a fixed step budget (chosen before seeing results) and no
+# val-based checkpoint selection, across 3 seeds (42/43/44). Otherwise identical to e1c.yaml.
+exp_name: e2_s42
+seed: 42
+
+model:
+  base: depth-anything/Depth-Anything-V2-Small-hf
+  lora:
+    r: 16
+    alpha: 16
+    dropout: 0.05
+    # DAv2-hf's backbone is DINOv2 (q_proj/k_proj/v_proj/o_proj), not generic ViT's query/value.
+    target_modules: [q_proj, v_proj]
+  aux_mask_head: false  # set true for E4
+
+data:
+  datasets: [mirror3d_nyu]
+  test_dataset: booster
+  processed_dir: data/processed
+  booster_max_side: 1024
+
+pseudolabel:
+  method: plane_fit  # unused for signal: gt, kept for consistency with e2.yaml
+  num_random_fills: 5       # color_fill only
+  include_gray_fill: true   # color_fill only
+  ring_r_in: 2                # plane_fit only: inner radius (px) of the fitting ring
+  ring_r_out: 24              # plane_fit only: outer radius (px) of the fitting ring
+  fit_method: weighted        # plane_fit only: weighted (default) | ransac (PLAN.md's literal
+                               # spec, kept for comparison -- empirically worse here, see Phase 8 STOP)
+  weighted_decay_px: 8         # fit_method: weighted -- ring pixel weight = exp(-dist_to_mask/this)
+  max_relative_rms: 0.10       # fit_method: weighted -- reliability threshold (weighted RMS / weighted mean |disp|)
+  ransac_inlier_frac: 0.02     # fit_method: ransac -- inlier threshold, as a fraction of the ring's median disparity
+  ransac_iters: 500            # fit_method: ransac
+  min_inliers: 300             # fit_method: ransac -- reliability threshold
+  min_inlier_ratio: 0.5        # fit_method: ransac -- reliability threshold
+  min_perimeter_coverage: 0.25  # always computed as a diagnostic; only gates fit_method: ransac
+                                 # (empirically does not predict fit quality here, see Phase 8 STOP)
+  min_instance_area_frac: 0.005  # drop connected components smaller than this
+
+loss:
+  w_mirror: 5.0
+  w_distill: 0.5
+  w_grad_matching: 0.5
+  w_mask_head: 0.2  # only used when model.aux_mask_head is true
+
+train:
+  signal: gt  # pseudo (E1) | gt (E2) | both (E3/E4)
+  optimizer: adamw
+  lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_steps: 100
+  schedule: cosine
+  total_steps: 1000           # Phase 9b: fixed, chosen before seeing results (was 3000)
+  checkpoint_selection: fixed_final  # Phase 9b: evaluate the final checkpoint, not the val-best one
+  val_every_steps: 100        # still logged for the training-curve figure only
+  batch_size: 8
+  input_size: 518
+  precision: bf16
+
+eval:
+  align: least_squares_disparity
+  thresholds: [1.25, 1.05]

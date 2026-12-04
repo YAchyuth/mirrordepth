@@ -10,3 +10,27 @@
   stages: [pseudolabel, train, evaluate]
 - config: configs/e2.yaml
   stages: [train, evaluate]
+
+# Phase 9b (PLAN.md Phase 9b addendum): no val-based checkpoint selection (fixed 1000 steps,
+# evaluate the final checkpoint), 3 seeds each. Also refreshes baselines to add B1gt -- B0/B1/B1p
+# are unchanged and will be skipped via their cached metrics.json hash.
+- config: configs/e1p.yaml
+  stages: [baselines]
+- config: configs/e1c_s42.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1c_s43.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1c_s44.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1p_s42.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1p_s43.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e1p_s44.yaml
+  stages: [pseudolabel, train, evaluate]
+- config: configs/e2_s42.yaml
+  stages: [train, evaluate]
+- config: configs/e2_s43.yaml
+  stages: [train, evaluate]
+- config: configs/e2_s44.yaml
+  stages: [train, evaluate]

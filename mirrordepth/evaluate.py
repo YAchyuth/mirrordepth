@@ -157,15 +157,40 @@ def make_planefit_postprocess(cfg: Config):
     (mirrordepth/planefit.py), applied at test time with the ground-truth mirror mask instead
     of a predicted one -- the real oracle for mask-based methods, since B1's color fill can
     make a large mirror read as a near object (PLAN.md section 1, problem 2)."""
-    def postprocess(pred_disp: np.ndarray, mirror_mask: np.ndarray, instance_ids, seed: int):
+    def postprocess(pred_disp: np.ndarray, mirror_mask: np.ndarray, instance_ids, gt_depth: np.ndarray,
+                     valid_all: np.ndarray, seed: int):
         virtual_disp, _reliability, stats = planefit.make_plane_fit_label(
             pred_disp.astype(np.float32), mirror_mask, instance_ids, cfg.pseudolabel, seed)
         return virtual_disp.astype(np.float64), stats
     return postprocess
 
 
+def make_planefit_gt_postaligned(cfg: Config):
+    """B1gt (PLAN.md Phase 9b): same ring geometry and weighting as B1p, but the plane is fit to
+    the GROUND-TRUTH disparity on the ring instead of the teacher's predicted disparity --
+    isolates how much of B1p's behavior is limited by the teacher's own disparity error near the
+    mirror vs. the plane-fit idea itself.
+
+    This is a POST-ALIGN function (runs after the whole image's single scale/shift alignment to
+    ground truth, overriding the final depth directly -- see `_eval_dataset`'s `post_align_fn`),
+    not a pre-align `postprocess_fn` like B1p: the GT-ring plane is already in true metric
+    disparity, so splicing it into the teacher's own arbitrary-scale disparity array before that
+    array's single whole-image affine alignment would silently rescale it by an affine calibrated
+    to the teacher's unrelated scale -- see `planefit.make_plane_fit_depth_override`'s docstring
+    for the concrete symptom this caused when B1gt first used the wrong hook."""
+    def post_align(aligned_depth: np.ndarray, mirror_mask: np.ndarray, instance_ids, gt_depth: np.ndarray,
+                    valid_all: np.ndarray, seed: int):
+        gt_disp = np.zeros_like(gt_depth, dtype=np.float64)
+        gt_disp[valid_all] = 1.0 / gt_depth[valid_all]
+        depth_out, stats = planefit.make_plane_fit_depth_override(
+            aligned_depth.astype(np.float64), mirror_mask, instance_ids, cfg.pseudolabel, seed,
+            ring_source_disp=gt_disp.astype(np.float32), ring_source_valid=valid_all, max_depth=MAX_DEPTH_M)
+        return depth_out, stats
+    return post_align
+
+
 def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, device: str,
-                   fill_fn, seed: int, postprocess_fn=None) -> tuple[list[dict], dict]:
+                   fill_fn, seed: int, postprocess_fn=None, post_align_fn=None) -> tuple[list[dict], dict]:
     preds_dir = RUNS_DIR / exp_name / "preds"
     preds_dir.mkdir(parents=True, exist_ok=True)
     planefit_stats_rows = []
@@ -176,16 +201,22 @@ def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, dev
         rgb, gt_depth, mirror_mask, instance_ids = _load_sample(dataset, split, sid)
         fx, fy, cx, cy = float(row["fx"]), float(row["fy"]), float(row["cx"]), float(row["cy"])
 
+        valid_all = gt_depth > 0
         input_rgb = fill_fn(rgb, mirror_mask) if fill_fn is not None else rgb
         pred_disp_t = infer_disparity(model, processor, Image.fromarray(input_rgb), device)
         pred_disp = pred_disp_t.numpy().astype(np.float64)
         if postprocess_fn is not None:
-            pred_disp, instance_stats = postprocess_fn(pred_disp, mirror_mask, instance_ids, _sid_seed(seed, sid))
+            pred_disp, instance_stats = postprocess_fn(pred_disp, mirror_mask, instance_ids, gt_depth,
+                                                         valid_all, _sid_seed(seed, sid))
             for s in instance_stats:
                 planefit_stats_rows.append({"sample_id": sid, **s})
 
-        valid_all = gt_depth > 0
         depth_pred, a, b = align_and_convert_to_depth(pred_disp, gt_depth, valid_all)
+        if post_align_fn is not None:
+            depth_pred, instance_stats = post_align_fn(depth_pred, mirror_mask, instance_ids, gt_depth,
+                                                         valid_all, _sid_seed(seed, sid))
+            for s in instance_stats:
+                planefit_stats_rows.append({"sample_id": sid, **s})
 
         m_mirror = compute_metrics(depth_pred, gt_depth, valid_all & mirror_mask)
         m_nonmirror = compute_metrics(depth_pred, gt_depth, valid_all & ~mirror_mask)
@@ -232,7 +263,7 @@ def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, dev
 
 
 def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, fill_fn, force: bool,
-                     postprocess_fn=None) -> dict:
+                     postprocess_fn=None, post_align_fn=None) -> dict:
     # Deliberately not using utils.is_stamped/write_stamp's DONE.json here: for a trained
     # experiment, train.py already writes runs/<exp>/DONE.json for ITS OWN stamp, and reusing
     # that file for evaluation's stamp too would make this step wrongly see training's stamp
@@ -254,7 +285,7 @@ def _run_experiment(exp_name: str, cfg: Config, model, processor, device: str, f
     datasets = [(cfg.data.datasets[0], "val"), (cfg.data.datasets[0], "test"), (cfg.data.test_dataset, "test")]
     for dataset, split in datasets:
         rows, summary = _eval_dataset(exp_name, dataset, split, model, processor, device, fill_fn, cfg.seed,
-                                       postprocess_fn=postprocess_fn)
+                                       postprocess_fn=postprocess_fn, post_align_fn=post_align_fn)
         for r in rows:
             r["split"] = split
         all_rows.extend(rows)
@@ -289,6 +320,10 @@ def run_baselines(cfg: Config, force: bool = False) -> None:
     _run_experiment("B1", cfg, teacher, processor, device, fill_fn=_boundary_mean_fill, force=force)
     _run_experiment("B1p", cfg, teacher, processor, device, fill_fn=None, force=force,
                     postprocess_fn=make_planefit_postprocess(cfg))
+    # B1gt (PLAN.md Phase 9b): isolates ring-fit quality from teacher disparity error (see
+    # make_planefit_gt_postaligned docstring).
+    _run_experiment("B1gt", cfg, teacher, processor, device, fill_fn=None, force=force,
+                    post_align_fn=make_planefit_gt_postaligned(cfg))
 
 
 _BASELINE_MATCH_TOL = 0.003

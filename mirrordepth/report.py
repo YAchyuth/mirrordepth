@@ -74,7 +74,8 @@ def run(cfg: Config, force: bool = False) -> None:
 
     for fn in [plots.fig_teaser, plots.fig_method_overview, plots.fig_pseudolabels,
                plots.fig_qualitative, plots.fig_birdseye, plots.fig_main_results, plots.fig_tradeoff,
-               plots.fig_training_curves, plots.fig_ablations, plots.fig_by_mirror_size, plots.fig_failures]:
+               plots.fig_training_curves, plots.fig_ablations, plots.fig_by_mirror_size, plots.fig_failures,
+               plots.fig_phase9b_seeds, plots.fig_phase9b_absrel_distribution]:
         plt.close(fn())
         logger.info("figure: %s", fn.__name__)
 

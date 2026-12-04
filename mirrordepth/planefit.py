@@ -148,43 +148,34 @@ def fit_plane_ransac(disp: np.ndarray, ring: np.ndarray, inlier_frac: float, ite
     }
 
 
-def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instance_ids: np.ndarray | None,
-                          pf_cfg, seed: int) -> tuple[np.ndarray, np.ndarray, list[dict]]:
-    """Builds the plane-fit virtual disparity (teacher's own prediction outside all mirrors,
-    fitted plane inside reliable instances) + a per-pixel reliability weight (1 = trust
-    normally, 0 = unreliable instance: keep the pixel inside the loss's mirror region but give
-    it zero weight rather than a fabricated bad label) + per-instance fit diagnostics.
-
-    `pf_cfg.fit_method` selects the fitting method: "weighted" (default; see
-    `fit_plane_weighted`'s docstring for why) or "ransac" (PLAN.md section 4's original spec,
-    kept for comparison -- empirically worse on this project's data, see PLAN.md Phase 8 STOP).
-    `pf_cfg` is `cfg.pseudolabel` (needs ring_r_in, ring_r_out, min_instance_area_frac, plus
-    weighted_decay_px/max_relative_rms for "weighted" or ransac_inlier_frac/ransac_iters/
-    min_inliers/min_inlier_ratio for "ransac"; min_perimeter_coverage is always computed and
-    reported as a diagnostic for both methods, but only gates reliability for "ransac" --
-    empirically it does not predict fit quality here, see PLAN.md Phase 8 STOP discussion).
-    """
+def _fit_instances(source_disp: np.ndarray, source_valid: np.ndarray, mask: np.ndarray,
+                    instance_ids: np.ndarray | None, pf_cfg, seed: int) -> list[dict]:
+    """Shared per-instance ring-fit + reliability logic, used by both `make_plane_fit_label`
+    (splices the fit into a shared disparity array) and `make_plane_fit_depth_override` (splices
+    it into an already-aligned depth array) -- the fitting and reliability gating are identical
+    either way; only what the caller does with a reliable fit differs."""
     rng = np.random.RandomState(seed)
     fit_method = getattr(pf_cfg, "fit_method", "weighted")
-    virtual_disp = teacher_orig_disp.copy()
-    reliability = np.ones(mask.shape, dtype=np.float32)
-
     instances = instance_masks(mask, instance_ids, pf_cfg.min_instance_area_frac)
-    stats = []
+    results = []
     for inst_idx, inst_mask in enumerate(instances):
         other = mask & ~inst_mask
-        ring = _ring_for_instance(inst_mask, other, pf_cfg.ring_r_in, pf_cfg.ring_r_out)
-        perim_cov = _perimeter_coverage(inst_mask, ring)
+        ring_geom = _ring_for_instance(inst_mask, other, pf_cfg.ring_r_in, pf_cfg.ring_r_out)
+        # perimeter coverage is about the ring's SHAPE (cut off by the frame or another mirror),
+        # not data availability, so it's measured on the geometric ring, before the source-validity
+        # restriction below.
+        perim_cov = _perimeter_coverage(inst_mask, ring_geom)
+        ring = ring_geom & source_valid
 
         if fit_method == "weighted":
-            fit = fit_plane_weighted(teacher_orig_disp, inst_mask, ring, pf_cfg.weighted_decay_px)
+            fit = fit_plane_weighted(source_disp, inst_mask, ring, pf_cfg.weighted_decay_px)
             reliable, reason = fit.get("ok", False), None
             if not reliable:
                 reason = "too_few_ring_px"
             elif fit["relative_rms"] > pf_cfg.max_relative_rms:
                 reliable, reason = False, "high_relative_rms"
         elif fit_method == "ransac":
-            fit = fit_plane_ransac(teacher_orig_disp, ring, pf_cfg.ransac_inlier_frac, pf_cfg.ransac_iters, rng)
+            fit = fit_plane_ransac(source_disp, ring, pf_cfg.ransac_inlier_frac, pf_cfg.ransac_iters, rng)
             reliable, reason = fit.get("ok", False), None
             if not reliable:
                 reason = "ransac_failed"
@@ -203,15 +194,85 @@ def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instan
             if np.any(plane_vals <= 0):
                 reliable, reason = False, "nonpositive_disparity"
 
-        if reliable:
+        results.append({"inst_idx": inst_idx, "inst_mask": inst_mask, "ys": ys, "xs": xs, "fit": fit,
+                         "reliable": reliable, "reason": reason, "perim_cov": perim_cov,
+                         "fit_method": fit_method})
+    return results
+
+
+def _fit_stats(r: dict) -> dict:
+    fit = r["fit"]
+    return {
+        "instance_idx": r["inst_idx"], "n_pixels": int(r["inst_mask"].sum()), "fit_method": r["fit_method"],
+        "n_ring": fit.get("n_ring", 0), "n_inliers": fit.get("n_inliers"),
+        "inlier_ratio": fit.get("inlier_ratio"), "relative_rms": fit.get("relative_rms"),
+        "perimeter_coverage": r["perim_cov"], "reliable": r["reliable"], "reason": r["reason"],
+    }
+
+
+def make_plane_fit_label(teacher_orig_disp: np.ndarray, mask: np.ndarray, instance_ids: np.ndarray | None,
+                          pf_cfg, seed: int, ring_source_disp: np.ndarray | None = None,
+                          ring_source_valid: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """Builds the plane-fit virtual disparity (teacher's own prediction outside all mirrors,
+    fitted plane inside reliable instances) + a per-pixel reliability weight (1 = trust
+    normally, 0 = unreliable instance: keep the pixel inside the loss's mirror region but give
+    it zero weight rather than a fabricated bad label) + per-instance fit diagnostics.
+
+    `pf_cfg.fit_method` selects the fitting method: "weighted" (default; see
+    `fit_plane_weighted`'s docstring for why) or "ransac" (PLAN.md section 4's original spec,
+    kept for comparison -- empirically worse on this project's data, see PLAN.md Phase 8 STOP).
+    `pf_cfg` is `cfg.pseudolabel` (needs ring_r_in, ring_r_out, min_instance_area_frac, plus
+    weighted_decay_px/max_relative_rms for "weighted" or ransac_inlier_frac/ransac_iters/
+    min_inliers/min_inlier_ratio for "ransac"; min_perimeter_coverage is always computed and
+    reported as a diagnostic for both methods, but only gates reliability for "ransac" --
+    empirically it does not predict fit quality here, see PLAN.md Phase 8 STOP discussion).
+
+    `ring_source_disp`/`ring_source_valid`: the disparity the RING is fit to, and where that
+    disparity is defined. Default (None) is `teacher_orig_disp` everywhere, reproducing the
+    original behavior exactly. IMPORTANT: this still splices the fitted plane into
+    `teacher_orig_disp`'s own (possibly arbitrary, e.g. teacher-relative) scale -- only valid when
+    `ring_source_disp` is ALREADY in that same scale. For a ring source in a genuinely different,
+    metric scale (ground truth), use `make_plane_fit_depth_override` instead, or the spliced plane
+    will be silently re-scaled by whatever affine alignment the rest of the image needs, which is
+    wrong (caught in PLAN.md Phase 9b's B1gt baseline -- see that function's docstring).
+    """
+    virtual_disp = teacher_orig_disp.copy()
+    reliability = np.ones(mask.shape, dtype=np.float32)
+    source_disp = ring_source_disp if ring_source_disp is not None else teacher_orig_disp
+    source_valid = ring_source_valid if ring_source_valid is not None else np.ones(mask.shape, dtype=bool)
+
+    results = _fit_instances(source_disp, source_valid, mask, instance_ids, pf_cfg, seed)
+    stats = []
+    for r in results:
+        if r["reliable"]:
+            fit, ys, xs = r["fit"], r["ys"], r["xs"]
             virtual_disp[ys, xs] = fit["a"] * xs + fit["b"] * ys + fit["c"]
         else:
-            reliability[inst_mask] = 0.0
-
-        stats.append({
-            "instance_idx": inst_idx, "n_pixels": int(inst_mask.sum()), "fit_method": fit_method,
-            "n_ring": fit.get("n_ring", 0), "n_inliers": fit.get("n_inliers"),
-            "inlier_ratio": fit.get("inlier_ratio"), "relative_rms": fit.get("relative_rms"),
-            "perimeter_coverage": perim_cov, "reliable": reliable, "reason": reason,
-        })
+            reliability[r["inst_mask"]] = 0.0
+        stats.append(_fit_stats(r))
     return virtual_disp, reliability, stats
+
+
+def make_plane_fit_depth_override(aligned_depth: np.ndarray, mask: np.ndarray, instance_ids: np.ndarray | None,
+                                   pf_cfg, seed: int, ring_source_disp: np.ndarray, ring_source_valid: np.ndarray,
+                                   max_depth: float) -> tuple[np.ndarray, list[dict]]:
+    """For an oracle baseline whose ring is fit in TRUE metric disparity (ground-truth depth,
+    inverted) rather than the teacher's own arbitrary-scale disparity (PLAN.md Phase 9b's B1gt):
+    the fitted plane is already in real units, so it must override the FINAL, already
+    scale/shift-ALIGNED depth prediction directly (in meters, via 1/plane), not get spliced into a
+    shared disparity array that's still headed into evaluate.py's single whole-image affine
+    alignment -- that alignment is calibrated to the teacher's unrelated scale, and would silently
+    and wrongly rescale an already-metric plane (this is what made an earlier version of B1gt look
+    clearly worse than B0: the fit itself was better than B1p's by every fit-diagnostic, but its
+    units were wrong by the time metrics were computed). Unreliable instances keep
+    `aligned_depth`'s own value (the teacher's normally-aligned prediction) unchanged."""
+    results = _fit_instances(ring_source_disp, ring_source_valid, mask, instance_ids, pf_cfg, seed)
+    depth_out = aligned_depth.copy()
+    stats = []
+    for r in results:
+        if r["reliable"]:
+            fit, ys, xs = r["fit"], r["ys"], r["xs"]
+            plane_disp = fit["a"] * xs + fit["b"] * ys + fit["c"]
+            depth_out[ys, xs] = np.clip(1.0 / plane_disp, 0.0, max_depth)
+        stats.append(_fit_stats(r))
+    return depth_out, stats

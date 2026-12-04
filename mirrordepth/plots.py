@@ -471,6 +471,75 @@ def fig_by_mirror_size(best_exp: str = "e2"):
     return fig
 
 
+def fig_phase9b_seeds(seed_groups: dict | None = None,
+                       datasets: list[tuple[str, str]] = (("mirror3d_nyu", "val"), ("mirror3d_nyu", "test"),
+                                                            ("booster", "test"))):
+    """Phase 9b: per-seed mirror AbsRel for E1c/E1p/E2 (3 seeds each, fixed 1000 steps, no
+    val-based checkpoint selection) against B0. The diamond + error bar is a paired-bootstrap 95%
+    CI for the SEED-AVERAGED prediction vs B0 (2000 resamples over images) -- not a CI of the
+    three per-seed point estimates, which would be a different and much less informative
+    quantity. The small dots are the 3 individual seeds, to show how much they actually spread."""
+    from mirrordepth import analysis as A
+    if seed_groups is None:
+        seed_groups = {"E1c": ["e1c_s42", "e1c_s43", "e1c_s44"], "E1p": ["e1p_s42", "e1p_s43", "e1p_s44"],
+                        "E2": ["e2_s42", "e2_s43", "e2_s44"]}
+    labels = list(seed_groups.keys())
+    fig, axes = plt.subplots(1, len(datasets), figsize=(5 * len(datasets), 5))
+    axes = np.atleast_1d(axes)
+    for ax, (ds, split) in zip(axes, datasets):
+        b0_key = ds if split == "test" else f"{ds}_{split}"
+        b0_val = A.load_metrics_json("B0")[b0_key]["mirror"]["AbsRel"]
+        ax.axhline(b0_val, color=method_color("B0"), linestyle="--", label="B0", zorder=1)
+        for i, label in enumerate(labels):
+            exps = seed_groups[label]
+            _, _, vals = A.seed_mean_std(exps, b0_key, "AbsRel")
+            color = method_color(label.upper())
+            xs = np.full(len(vals), float(i)) + np.linspace(-0.08, 0.08, len(vals))
+            ax.scatter(xs, vals, color=color, alpha=0.5, s=40, zorder=2)
+
+            seedavg = A.seed_averaged_per_image(exps, ds, split)
+            a_vals = {sid: m["AbsRel"] for sid, m in seedavg.items() if m["n_valid"] > 0}
+            b0_vals = A.per_image_mirror_values("B0", ds, split, "AbsRel")
+            boot = A.paired_bootstrap(a_vals, b0_vals)
+            mean_abs, lo_abs, hi_abs = b0_val + boot["mean_diff"], b0_val + boot["ci_lo"], b0_val + boot["ci_hi"]
+            ax.errorbar([i], [mean_abs], yerr=[[mean_abs - lo_abs], [hi_abs - mean_abs]], fmt="D",
+                        color=color, capsize=5, markersize=8, zorder=3, label=label)
+        ax.set_xticks(range(len(labels)))
+        ax.set_xticklabels(labels)
+        ax.set_xlim(-0.6, len(labels) - 0.4)
+        ax.set_title(f"{ds} ({split})", fontsize=FONT_SIZE)
+        ax.set_ylabel("mirror AbsRel (lower better)")
+    axes[0].legend(fontsize=FONT_SIZE - 3, loc="upper left")
+    _save(fig, "phase9b_seed_variance")
+    return fig
+
+
+def fig_phase9b_absrel_distribution(datasets: list[tuple[str, str]] = (("mirror3d_nyu", "val"),
+                                                                        ("mirror3d_nyu", "test"),
+                                                                        ("booster", "test")),
+                                     exps: list[str] = ("B0", "B1p", "B1gt")):
+    """Phase 9b item 5: per-image mirror AbsRel distribution (not just the mean) for B0/B1p/B1gt
+    -- shows whether a few images dominate the mean (see the Phase 9b STOP message: NYU's mean
+    sits well above its median because of a handful of outlier images; Booster's doesn't)."""
+    from mirrordepth import analysis as A
+    fig, axes = plt.subplots(1, len(datasets), figsize=(5 * len(datasets), 5))
+    axes = np.atleast_1d(axes)
+    for ax, (ds, split) in zip(axes, datasets):
+        data = [list(A.per_image_mirror_values(exp, ds, split, "AbsRel").values()) for exp in exps]
+        colors = [method_color(exp) for exp in exps]
+        bp = ax.boxplot(data, tick_labels=list(exps), showmeans=True, meanline=True,
+                         patch_artist=True, widths=0.6)
+        for patch, color in zip(bp["boxes"], colors):
+            patch.set_facecolor(color)
+            patch.set_alpha(0.4)
+        ax.set_title(f"{ds} ({split})", fontsize=FONT_SIZE)
+        ax.set_ylabel("per-image mirror AbsRel")
+    axes[0].text(0.02, 0.98, "box = IQR, solid = median, dashed = mean", transform=axes[0].transAxes,
+                 fontsize=FONT_SIZE - 3, va="top")
+    _save(fig, "phase9b_absrel_distribution")
+    return fig
+
+
 def fig_failures(best_exp: str = "e2", n: int = 3):
     """11. Failure cases: the n test images where best improved least or got worse, same
     layout as fig_qualitative, with a one-line note under each."""

@@ -300,6 +300,13 @@ def run(cfg: Config, force: bool = False) -> None:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
+    # PLAN.md Phase 9b: "checkpoint_selection: fixed_final" trains a fixed number of steps
+    # (decided before seeing any result) and evaluates whatever checkpoint is at the end, instead
+    # of picking the step with the best val metric -- val is still logged every val_every_steps for
+    # the training-curve figure, just never used to choose a checkpoint. Default stays "val_best"
+    # (PLAN.md Phase 9's original spec) so every other experiment's behavior is unchanged.
+    checkpoint_selection = getattr(cfg.train, "checkpoint_selection", "val_best")
+
     start_step = 0
     best_val_absrel = float("inf")
     best_step = None
@@ -373,7 +380,8 @@ def run(cfg: Config, force: bool = False) -> None:
             # checkpoint selection explicitly excludes step 0 (PLAN.md Phase 9): the first
             # validate_now is already at step+1 >= val_every_steps >= 1, so this is automatic,
             # but the condition is kept explicit rather than relying on that alone.
-            if step + 1 > 0 and val_metrics["val_mirror_absrel"] < best_val_absrel:
+            if (checkpoint_selection == "val_best" and step + 1 > 0
+                    and val_metrics["val_mirror_absrel"] < best_val_absrel):
                 best_val_absrel = val_metrics["val_mirror_absrel"]
                 best_step = step + 1
                 model.save_pretrained(str(ckpt_dir / "best"))
@@ -387,7 +395,13 @@ def run(cfg: Config, force: bool = False) -> None:
                 ckpt_state["mask_head"] = mask_head.state_dict()
             torch.save(ckpt_state, last_ckpt)
 
-    if not (ckpt_dir / "best").exists():
+    if checkpoint_selection == "fixed_final":
+        model.save_pretrained(str(ckpt_dir / "best"))  # "best" dir name kept so evaluate.py needs no change
+        best_step = total_steps
+        best_val_absrel = history_rows[-1]["val_mirror_absrel"] if history_rows else float("nan")
+        logger.info("%s: checkpoint_selection=fixed_final, saved final checkpoint at step %d "
+                     "(val_mirror_absrel=%s, not used to choose it)", cfg.exp_name, best_step, best_val_absrel)
+    elif not (ckpt_dir / "best").exists():
         # degenerate case: val_mirror_absrel was never finite (e.g. no mirror pixels in val)
         model.save_pretrained(str(ckpt_dir / "best"))
         best_step = total_steps
