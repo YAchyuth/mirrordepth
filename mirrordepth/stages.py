@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from mirrordepth.config import Config
 
-STAGES = ["data", "pseudolabel", "baselines", "train", "evaluate", "report"]
+STAGES = ["data", "pseudolabel", "baselines", "train", "evaluate", "report", "gt_audit"]
 
 
 def run_stage(stage: str, cfg: Config, force: bool) -> None:
@@ -27,5 +27,8 @@ def run_stage(stage: str, cfg: Config, force: bool) -> None:
     elif stage == "report":
         from mirrordepth import report
         report.run(cfg, force=force)
+    elif stage == "gt_audit":
+        from mirrordepth import gt_audit
+        gt_audit.run(cfg, force=force)
     else:
         raise ValueError(f"unknown stage: {stage}")
