@@ -2,7 +2,7 @@
 
 Run via `python -m mirrordepth gt_audit --config configs/e1p.yaml` (see `mirrordepth/gt_audit.py`).
 Raw outputs: `results/phase9c_ratio_check.csv`, `results/phase9c_worst6_audit.json`,
-`results/figures/phase9c_worst6_*.png`.
+`results/figures/phase9c_worst6.png` (one combined figure, one row per worst image).
 
 ## 1. Mask/ring depth ratio
 

@@ -13,9 +13,10 @@ Three checks, run against data/processed/mirror3d_nyu directly (not a trained mo
    (it is, for every instance checked) and (b) how far Mirror3D's own delta annotation
    leaks past its own mask boundary, which matters because that leakage can land inside
    the fitting ring.
-3. A saved 5-panel figure (RGB / raw sensor depth / decoded signed delta / our refined GT
-   / mask) plus printed min/median/max in both the mask and the ring, for the worst B1gt
-   images by mirror AbsRel -- the images this audit was commissioned to explain.
+3. One combined 5-panel-per-row figure (RGB / raw sensor depth / decoded signed delta / our
+   refined GT / mask), one row per worst B1gt image by mirror AbsRel -- the images this
+   audit was commissioned to explain -- plus printed min/median/max in both the mask and
+   the ring (Phase 12: merged from 6 separate PNGs into results/figures/phase9c_worst6.png).
 
 See results/phase9c_gt_audit.md for the conclusion this produced.
 """
@@ -34,6 +35,10 @@ from PIL import Image
 from mirrordepth.config import REPO_ROOT, Config
 from mirrordepth.data import _extract_nyu_rgb_depth
 from mirrordepth.planefit import instance_masks, _ring_for_instance
+from mirrordepth.plots import _setup_style
+
+_setup_style()  # match the rest of the repo's figures (11pt font, white background) even when
+                 # this module is imported standalone, e.g. `python -m mirrordepth gt_audit`
 
 logger = logging.getLogger("mirrordepth")
 
@@ -101,11 +106,13 @@ def worst_b1gt_images(n: int = N_WORST) -> list[tuple[str, str]]:
 
 def audit_worst_images(worst: list[tuple[str, str]]) -> dict:
     """Items 2+3: re-derive refined depth exactly as Mirror3D's script does, diff against
-    data/processed, and save the RGB/raw/delta/GT/mask figure, for each worst image."""
+    data/processed, and save one combined RGB/raw/delta/GT/mask figure (one row per image)."""
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     results = {}
+    fig, all_axes = plt.subplots(len(worst), 5, figsize=(22, 4.2 * len(worst)))
+    all_axes = np.atleast_2d(all_axes)
     with h5py.File(MAT_PATH, "r") as h5:
-        for sid, split in worst:
+        for row_idx, (sid, split) in enumerate(worst):
             rgb, raw_mm = _extract_nyu_rgb_depth(h5, int(sid))
             delta_mm = np.array(Image.open(DELTA_DIR / f"{sid}.png"))
             mask = np.array(Image.open(PROC / split / "mask" / f"{sid}.png")) > 0
@@ -156,7 +163,7 @@ def audit_worst_images(worst: list[tuple[str, str]]) -> dict:
             }
 
             vmax = float(np.percentile(our_depth_m[our_depth_m > 0], 99)) if (our_depth_m > 0).any() else 5.0
-            fig, axes = plt.subplots(1, 5, figsize=(22, 4.2))
+            axes = all_axes[row_idx]
             axes[0].imshow(rgb); axes[0].set_title("RGB")
             im1 = axes[1].imshow(raw_mm / 1000.0, cmap="viridis", vmin=0, vmax=vmax)
             axes[1].set_title("raw `depths` (sensor, m)"); plt.colorbar(im1, ax=axes[1], fraction=0.046)
@@ -167,10 +174,12 @@ def audit_worst_images(worst: list[tuple[str, str]]) -> dict:
             axes[4].imshow(mask, cmap="gray"); axes[4].set_title("mirror mask")
             for ax in axes:
                 ax.axis("off")
-            fig.suptitle(f"Phase 9c -- {split}/{sid} (one of the {len(worst)} worst B1gt mirror-AbsRel images)")
-            fig.tight_layout()
-            fig.savefig(FIG_DIR / f"phase9c_worst6_{sid}.png", dpi=130)
-            plt.close(fig)
+            axes[0].text(-0.08, 0.5, f"{split}/{sid}", transform=axes[0].transAxes, rotation=90,
+                         va="center", ha="center", fontsize=11)
+    fig.suptitle(f"Phase 9c -- the {len(worst)} worst B1gt mirror-AbsRel NYU images")
+    fig.tight_layout(rect=(0, 0, 1, 0.97))  # reserve room so suptitle doesn't overlap row-0's colorbar
+    fig.savefig(FIG_DIR / "phase9c_worst6.png", dpi=130)
+    plt.close(fig)
     return results
 
 
@@ -189,4 +198,4 @@ def run(cfg: Config, force: bool = False) -> None:
         json.dump(worst_results, f, indent=2)
 
     logger.info("gt_audit: wrote results/phase9c_ratio_check.csv, results/phase9c_worst6_audit.json, "
-                 "results/figures/phase9c_worst6_*.png")
+                 "results/figures/phase9c_worst6.png")

@@ -19,18 +19,20 @@ PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 RUNS_DIR = REPO_ROOT / "runs"
 FIGURES_DIR = REPO_ROOT / "results" / "figures"
 
-# One colorblind-safe color per method, consistent across every figure.
+# One colorblind-safe color per method, consistent across every figure. Keys are uppercase;
+# method_color() normalizes lookups, so callers can pass either casing ("B1p" or "B1P").
 METHOD_COLORS = {
-    "B0": "#7f7f7f", "B1": "#1f77b4", "B2": "#7ebeea",
-    "E1": "#ff7f0e", "E2": "#2ca02c", "E3": "#9467bd", "E4": "#d62728",
+    "B0": "#7f7f7f", "B1": "#1f77b4", "B2": "#7ebeea", "B1P": "#0b3d91", "B1GT": "#17becf",
+    "E1": "#ff7f0e", "E1C": "#ff7f0e", "E1P": "#8c564b", "E2": "#2ca02c", "E3": "#9467bd", "E4": "#d62728",
 }
-_FALLBACK_COLORS = ["#8c564b", "#e377c2", "#17becf", "#bcbd22", "#aec7e8", "#ffbb78"]
+_FALLBACK_COLORS = ["#e377c2", "#bcbd22", "#aec7e8", "#ffbb78"]
 
 
 def method_color(name: str) -> str:
-    if name in METHOD_COLORS:
-        return METHOD_COLORS[name]
-    idx = abs(hash(name)) % len(_FALLBACK_COLORS)
+    key = name.upper()
+    if key in METHOD_COLORS:
+        return METHOD_COLORS[key]
+    idx = abs(hash(key)) % len(_FALLBACK_COLORS)
     return _FALLBACK_COLORS[idx]
 
 
@@ -106,16 +108,18 @@ def load_history(exp: str) -> list[dict]:
 
 
 def _pick_mirror3d_test_samples(n: int) -> list[str]:
-    """Picks the n test images with the largest mirror_pixel_fraction (a transparent,
+    """Picks the n test-split images with the largest mirror_pixel_fraction (a transparent,
     non-cherry-picked-by-outcome criterion: clearer mirrors make clearer figures)."""
     rows = load_metrics_per_image("B0")
-    rows = [r for r in rows if r["dataset"] == "mirror3d_nyu"]
+    rows = [r for r in rows if r["dataset"] == "mirror3d_nyu" and r["split"] == "test"]
     rows.sort(key=lambda r: float(r["mirror_pixel_fraction"]), reverse=True)
     return [r["sample_id"] for r in rows[:n]]
 
 
-def fig_teaser(best_exp: str = "e2"):
-    """1. Teaser: 3 test images x (rgb, DAv2 zero-shot, our best model)."""
+def fig_teaser(best_exp: str = "e1p"):
+    """1. Teaser: 3 test images x (rgb, DAv2 zero-shot, a trained mask-free model). `best_exp`
+    defaults to E1p, the label type this project is actually about -- not a claim that any
+    trained variant is confirmed better (see README Results: none clearly is)."""
     sids = _pick_mirror3d_test_samples(3)
     fig, axes = plt.subplots(3, len(sids), figsize=(3.2 * len(sids), 9.6), constrained_layout=True)
 
@@ -126,7 +130,7 @@ def fig_teaser(best_exp: str = "e2"):
         _contour_mask(axes[0, col], mask)
         axes[0, col].set_title(sid, fontsize=FONT_SIZE)
 
-    for row, (exp, label) in enumerate([("B0", "DAv2 zero-shot"), (best_exp, "our best model")], start=1):
+    for row, (exp, label) in enumerate([("B0", "DAv2 zero-shot"), (best_exp, f"fine-tuned ({best_exp.upper()})")], start=1):
         preds = [_load_pred_depth(exp, "mirror3d_nyu", sid) for sid in sids]
         vmin = min(p.min() for p in preds)
         vmax = max(p.max() for p in preds)
@@ -140,7 +144,8 @@ def fig_teaser(best_exp: str = "e2"):
     for ax in axes.flat:
         ax.set_xticks([])
         ax.set_yticks([])
-    fig.suptitle("Zero-shot depth is fooled by the mirror's reflection; our model is not")
+    fig.suptitle("Zero-shot depth is fooled by the mirror's reflection -- the idea this project "
+                 "tests, not a confirmed fix (see Results)")
     _save(fig, "teaser")
     return fig
 
@@ -240,14 +245,15 @@ def fig_pseudolabels():
     return fig
 
 
-def fig_qualitative(best_exp: str = "e2", n: int = 6, sids: list[str] | None = None, name: str = "qualitative",
+def fig_qualitative(best_exp: str = "e1p", n: int = 6, sids: list[str] | None = None, name: str = "qualitative",
                      note_fn=None):
-    """4. Qualitative comparison: n test images x (rgb, gt, B0, B1, best, error-of-best)."""
+    """4. Qualitative comparison: n test images x (rgb, gt, B0, B1, best_exp, error-of-best_exp).
+    `best_exp` defaults to E1p (not a claim it's confirmed better -- see README Results)."""
     sids = sids or _pick_mirror3d_test_samples(n)
     fig, axes = plt.subplots(len(sids), 6, figsize=(18, 3 * len(sids)), constrained_layout=True)
     if len(sids) == 1:
         axes = axes[None, :]
-    col_titles = ["rgb", "ground truth", "B0", "B1", "our best", "error (best)"]
+    col_titles = ["rgb", "ground truth", "B0", "B1", best_exp.upper(), f"error ({best_exp.upper()})"]
 
     for row, sid in enumerate(sids):
         rgb = _load_rgb("mirror3d_nyu", "test", sid)
@@ -286,8 +292,8 @@ def fig_qualitative(best_exp: str = "e2", n: int = 6, sids: list[str] | None = N
     return fig
 
 
-def fig_birdseye(best_exp: str = "e2", n: int = 2):
-    """5. Top-down point cloud: n images x (B0, best), x vs depth, mirror points red."""
+def fig_birdseye(best_exp: str = "e1p", n: int = 2):
+    """5. Top-down point cloud: n images x (B0, best_exp), x vs depth, mirror points red."""
     sids = _pick_mirror3d_test_samples(n)
     fig, axes = plt.subplots(n, 2, figsize=(10, 4.2 * n))
     if n == 1:
@@ -325,20 +331,22 @@ def fig_birdseye(best_exp: str = "e2", n: int = 2):
     return fig
 
 
-def fig_main_results(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"),
+def fig_main_results(exps: list[str] = ("B0", "B1", "B1p", "B1gt", "E1c", "E1p", "E2"),
                       datasets: list[str] = ("mirror3d_nyu", "booster")):
-    """6. Main results: grouped bars, mirror AbsRel (left) and delta<1.05 (right), per dataset."""
-    exps = [e for e in exps if (RUNS_DIR / (e if e not in ("E1","E2","E3","E4") else e.lower()) / "metrics.json").exists()]
-    exp_dirs = [(e, e if e in ("B0", "B1", "B2") else e.lower()) for e in exps]
+    """6. Main results: grouped bars, mirror AbsRel (left) and delta<1.05 (right), per dataset.
+    Each label is seed-mean'd over mirrordepth.analysis.MAIN_EXP_GROUPS[label] (a single run for
+    the deterministic baselines, 3 seeds for E1c/E1p/E2 -- Phase 9b's fixed-step protocol)."""
+    from mirrordepth import analysis as A
+    exps = [e for e in exps if e in A.MAIN_EXP_GROUPS]
 
     fig, (ax_absrel, ax_delta) = plt.subplots(1, 2, figsize=(14, 5))
     n_groups = len(datasets)
-    width = 0.8 / max(1, len(exp_dirs))
+    width = 0.8 / max(1, len(exps))
 
-    for i, (label, dirname) in enumerate(exp_dirs):
-        m = load_metrics(dirname)
-        absrels = [m[d]["mirror"]["AbsRel"] if d in m and m[d]["mirror"]["AbsRel"] is not None else 0 for d in datasets]
-        deltas = [m[d]["mirror"]["delta105"] if d in m and m[d]["mirror"]["delta105"] is not None else 0 for d in datasets]
+    for i, label in enumerate(exps):
+        dirnames = A.MAIN_EXP_GROUPS[label]
+        absrels = [A.seed_mean_std(dirnames, d, "AbsRel")[0] for d in datasets]
+        deltas = [A.seed_mean_std(dirnames, d, "delta105")[0] for d in datasets]
         xs = np.arange(n_groups) + i * width - 0.4 + width / 2
         bars1 = ax_absrel.bar(xs, absrels, width=width, color=method_color(label), label=label)
         bars2 = ax_delta.bar(xs, deltas, width=width, color=method_color(label), label=label)
@@ -356,32 +364,36 @@ def fig_main_results(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"),
     return fig
 
 
-def fig_tradeoff(exps: list[str] = ("B0", "B1", "E1", "E2", "E3", "E4"), dataset: str = "mirror3d_nyu"):
-    """7. Trade-off: mirror AbsRel vs non-mirror AbsRel, one point per experiment, Mirror3D."""
+def fig_tradeoff(exps: list[str] = ("B0", "B1", "B1p", "B1gt", "E1c", "E1p", "E2"), dataset: str = "mirror3d_nyu"):
+    """7. Trade-off: mirror AbsRel vs non-mirror AbsRel, one point per experiment, Mirror3D
+    (seed-mean'd for E1c/E1p/E2, same groups as fig_main_results)."""
+    from mirrordepth import analysis as A
     fig, ax = plt.subplots(figsize=(6.5, 6))
+    # Several points (e.g. B0/B1p/E1p on Mirror3D) land almost on top of each other -- a legend
+    # avoids the inline-text collisions that offset-tweaking can't reliably fix at this spacing.
     for label in exps:
-        dirname = label if label in ("B0", "B1", "B2") else label.lower()
-        path = RUNS_DIR / dirname / "metrics.json"
-        if not path.exists():
+        if label not in A.MAIN_EXP_GROUPS:
             continue
-        m = load_metrics(dirname)
-        if dataset not in m:
+        dirnames = A.MAIN_EXP_GROUPS[label]
+        x, _, xv = A.seed_mean_std(dirnames, dataset, "AbsRel", pixel_set="mirror")
+        y, _, yv = A.seed_mean_std(dirnames, dataset, "AbsRel", pixel_set="non_mirror")
+        if not xv or not yv:
             continue
-        x, y = m[dataset]["mirror"]["AbsRel"], m[dataset]["non_mirror"]["AbsRel"]
-        if x is None or y is None:
-            continue
-        ax.scatter([x], [y], s=80, color=method_color(label), zorder=3)
-        ax.annotate(label, (x, y), textcoords="offset points", xytext=(6, 4), fontsize=FONT_SIZE)
+        ax.scatter([x], [y], s=80, color=method_color(label), zorder=3, label=label)
     ax.set_xlabel(f"{dataset}: mirror-region AbsRel")
     ax.set_ylabel(f"{dataset}: non-mirror AbsRel")
     ax.annotate("better", xy=(0.02, 0.02), xycoords="axes fraction", fontsize=FONT_SIZE - 1, color="#2ca02c")
+    ax.legend(fontsize=FONT_SIZE - 1, loc="center left", bbox_to_anchor=(1.02, 0.5))
     _save(fig, "tradeoff")
     return fig
 
 
-def fig_training_curves(exps: list[str] = ("e1c", "e1p", "e2", "e3", "e4")):
+def fig_training_curves(exps: list[str] = ("e1c", "e1p", "e2")):
     """8. Training curves: train loss + val mirror AbsRel per step (Phase 9: step-based
-    training, not epochs), chosen checkpoint marked."""
+    training, not epochs), chosen checkpoint marked. Uses the original single 3000-step,
+    val-best-checkpoint runs (longer curve, more informative shape) -- the main table's reported
+    numbers instead use Phase 9b's fixed 1000-step, no-val-peeking, 3-seed protocol
+    (mirrordepth.analysis.MAIN_EXP_GROUPS), which has no single curve to plot."""
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
     any_plotted = False
     for exp in exps:
@@ -405,38 +417,11 @@ def fig_training_curves(exps: list[str] = ("e1c", "e1p", "e2", "e3", "e4")):
     return fig
 
 
-def fig_ablations(dataset: str = "mirror3d_nyu"):
-    """9. Ablations: mirror AbsRel vs LoRA rank, and vs w_mirror, with non-mirror AbsRel too."""
-    fig, (ax_rank, ax_w) = plt.subplots(1, 2, figsize=(14, 5))
-
-    rank_points = [(4, "a1_r4"), (16, "e1"), (8, "a1_r8"), (32, "a1_r32")]
-    rank_points.sort(key=lambda t: t[0])
-    ranks = [r for r, _ in rank_points]
-    mirror = [load_metrics(e)[dataset]["mirror"]["AbsRel"] for _, e in rank_points]
-    nonmirror = [load_metrics(e)[dataset]["non_mirror"]["AbsRel"] for _, e in rank_points]
-    ax_rank.plot(ranks, mirror, "o-", color=method_color("E1"), label="mirror")
-    ax_rank.plot(ranks, nonmirror, "o--", color="#999999", label="non-mirror")
-    ax_rank.set_xlabel("LoRA rank"); ax_rank.set_ylabel("AbsRel"); ax_rank.set_xscale("log", base=2)
-    ax_rank.set_xticks(ranks); ax_rank.set_xticklabels(ranks)
-    ax_rank.legend(fontsize=FONT_SIZE - 2)
-
-    w_points = [(1, "a2_w1"), (5, "e1"), (10, "a2_w10")]
-    ws = [w for w, _ in w_points]
-    mirror_w = [load_metrics(e)[dataset]["mirror"]["AbsRel"] for _, e in w_points]
-    nonmirror_w = [load_metrics(e)[dataset]["non_mirror"]["AbsRel"] for _, e in w_points]
-    ax_w.plot(ws, mirror_w, "o-", color=method_color("E1"), label="mirror")
-    ax_w.plot(ws, nonmirror_w, "o--", color="#999999", label="non-mirror")
-    ax_w.set_xlabel("w_mirror"); ax_w.set_ylabel("AbsRel")
-    ax_w.legend(fontsize=FONT_SIZE - 2)
-
-    _save(fig, "ablations")
-    return fig
-
-
-def fig_by_mirror_size(best_exp: str = "e2"):
-    """10. Where it helps: per-image improvement (B0 - best, mirror AbsRel) vs mirror pixel
+def fig_by_mirror_size(best_exp: str = "e1p"):
+    """10. Where it helps: per-image improvement (B0 - best_exp, mirror AbsRel) vs mirror pixel
     fraction, binned small/medium/large, both datasets combined (no images are reproduced
-    here, only aggregate numbers, so Booster's license caution doesn't apply)."""
+    here, only aggregate numbers, so Booster's license caution doesn't apply). `best_exp`
+    defaults to E1p, not a claim of a confirmed overall improvement (see README Results)."""
     b0_rows = {(r["dataset"], r["sample_id"]): r for r in load_metrics_per_image("B0")}
     best_rows = load_metrics_per_image(best_exp)
 
@@ -540,8 +525,8 @@ def fig_phase9b_absrel_distribution(datasets: list[tuple[str, str]] = (("mirror3
     return fig
 
 
-def fig_failures(best_exp: str = "e2", n: int = 3):
-    """11. Failure cases: the n test images where best improved least or got worse, same
+def fig_failures(best_exp: str = "e1p", n: int = 3):
+    """11. Failure cases: the n test images where best_exp improved least or got worse, same
     layout as fig_qualitative, with a one-line note under each."""
     b0_rows = {r["sample_id"]: r for r in load_metrics_per_image("B0") if r["dataset"] == "mirror3d_nyu"}
     best_rows = {r["sample_id"]: r for r in load_metrics_per_image(best_exp) if r["dataset"] == "mirror3d_nyu"}

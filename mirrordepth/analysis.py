@@ -21,11 +21,31 @@ def load_metrics_json(exp_name: str) -> dict:
         return json.load(f)
 
 
-def seed_mean_std(exp_names: list[str], dataset_key: str, metric: str) -> tuple[float, float, list[float]]:
+# PLAN.md Phase 12 (reduced, 2026): which run directories back each main-table row. Single-dir
+# rows (B0/B1/B1p/B1gt) are deterministic oracle/zero-shot baselines, no seed variance. The
+# E1c/E1p/E2 rows are Phase 9b's fixed-step, no-val-peeking protocol (1000 steps, checkpoint_selection:
+# fixed_final), 3 seeds each -- the only protocol for these that doesn't have look-ahead bias, so
+# it's what the main table reports (not the original single-seed e1c/e1p/e2 val-best runs).
+MAIN_EXP_GROUPS = {
+    "B0": ["B0"], "B1": ["B1"], "B1p": ["B1p"], "B1gt": ["B1gt"],
+    "E1c": ["e1c_s42", "e1c_s43", "e1c_s44"],
+    "E1p": ["e1p_s42", "e1p_s43", "e1p_s44"],
+    "E2": ["e2_s42", "e2_s43", "e2_s44"],
+}
+
+# Phase 9c (results/phase9c_gt_audit.md, section 4i): NYU test instances with mask/ring GT depth
+# ratio < 0.3, most consistent with an error in Mirror3D's upstream mirror-plane annotation, not
+# this project's processing. Reported as an explicit exclusion set, not folded into the default
+# NYU numbers.
+NYU_RATIO_LT_0_3_EXCLUDE = {"678", "692", "723", "724", "742", "1294", "1353"}
+
+
+def seed_mean_std(exp_names: list[str], dataset_key: str, metric: str,
+                   pixel_set: str = "mirror") -> tuple[float, float, list[float]]:
     """Mean/std of a dataset-level metric (e.g. "mirror3d_nyu_val", "AbsRel") across seed runs."""
     vals = []
     for e in exp_names:
-        v = load_metrics_json(e).get(dataset_key, {}).get("mirror", {}).get(metric)
+        v = load_metrics_json(e).get(dataset_key, {}).get(pixel_set, {}).get(metric)
         if v is not None:
             vals.append(v)
     return float(np.mean(vals)), float(np.std(vals)), vals
