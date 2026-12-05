@@ -23,22 +23,77 @@ RUNS_DIR = REPO_ROOT / "runs"
 MAX_DEPTH_M = 10.0  # indoor room-scale cap (standard NYU-style eval convention)
 PLANARITY_RANSAC_ITERS = 200
 PLANARITY_INLIER_THRESH_M = 0.02
+ALIGN_RANSAC_ITERS = 500
+ALIGN_RANSAC_INLIER_FRAC = 0.05  # inlier threshold, as a fraction of valid pixels' median |gt_disp|
+ALIGN_RANSAC_SCORE_SAMPLES = 5000  # score each hypothesis on a random subsample, not every pixel
+                                     # (up to ~280k valid pixels/image otherwise -- standard
+                                     # large-point-set RANSAC practice; the winning hypothesis'
+                                     # final inlier set and refit still use every valid pixel)
 
 
-def align_least_squares(pred_disp: np.ndarray, gt_depth: np.ndarray, valid: np.ndarray) -> tuple[float, float]:
-    """Scale+shift so pred_disp best matches 1/gt_depth (disparity space), over `valid` pixels."""
+def align_least_squares(pred_disp: np.ndarray, gt_depth: np.ndarray, valid: np.ndarray,
+                         seed: int = 0) -> tuple[float, float]:
+    """Scale+shift so pred_disp best matches 1/gt_depth (disparity space), over `valid` pixels.
+
+    Fit via RANSAC (2-point minimal sample, refit by ordinary least squares on the winning
+    inlier set), not plain OLS. PLAN.md Phase 12 item 2 found plain OLS over the *whole* image
+    (the intended "the mirror can't cheat" protocol) breaks down on high-mirror-fraction images:
+    on NYU test images 670/730/709 (29-37% mirror), the teacher's disparity correlates with
+    ground-truth disparity at 0.87-0.98 over non-mirror pixels alone, but the whole-image
+    correlation collapses to ~0 or goes negative once the large, differently-distributed mirror
+    region is included in a single OLS fit -- producing a near-zero scale (670: a=0.004, a
+    visually constant depth map) or a sign-flipped one (730: a=-0.049, so the farther something
+    reads in disparity, the *closer* OLS places it in depth). RANSAC recovers the fit the
+    non-mirror majority actually supports (confirmed: non-mirror AbsRel on these images drops
+    from 0.25-0.37 under OLS to 0.04-0.13 under RANSAC, in line with this project's aggregate
+    non-mirror AbsRel) while still fitting over the whole image, blind to the mirror mask --
+    it just naturally treats the mirror's contiguous outlier cluster as RANSAC outliers rather
+    than being dominated by it."""
     gt_disp = np.zeros_like(gt_depth, dtype=np.float64)
     gt_disp[valid] = 1.0 / gt_depth[valid]
     x = pred_disp[valid].astype(np.float64)
     y = gt_disp[valid]
-    A = np.stack([x, np.ones_like(x)], axis=1)
-    sol, *_ = np.linalg.lstsq(A, y, rcond=None)
+    n = len(x)
+    if n < 2:
+        return 0.0, float(y[0]) if n else 0.0
+
+    rng = np.random.RandomState(seed)
+    thresh = max(ALIGN_RANSAC_INLIER_FRAC * float(np.median(np.abs(y))), 1e-8)
+    idx_all = np.arange(n)
+    if n <= ALIGN_RANSAC_SCORE_SAMPLES:
+        x_score, y_score = x, y
+    else:
+        score_idx = rng.choice(idx_all, ALIGN_RANSAC_SCORE_SAMPLES, replace=False)
+        x_score, y_score = x[score_idx], y[score_idx]
+
+    best_a, best_b, best_count = None, None, -1
+    for _ in range(ALIGN_RANSAC_ITERS):
+        # rng.choice(..., replace=False) shuffles/partitions the whole population internally
+        # even for a 2-item sample -- O(n) per call, dominant cost at n ~ 10^5. randint is O(1);
+        # i==j is negligible odds at this n and just costs one skipped iteration when it happens.
+        i, j = rng.randint(0, n, size=2)
+        if x[i] == x[j]:
+            continue
+        a = (y[j] - y[i]) / (x[j] - x[i])
+        b = y[i] - a * x[i]
+        count = int((np.abs(a * x_score + b - y_score) < thresh).sum())
+        if count > best_count:
+            best_count, best_a, best_b = count, a, b
+
+    if best_a is None:
+        best_inliers = np.ones(n, dtype=bool)  # degenerate (e.g. all x identical): fall back to OLS on all
+    else:
+        best_inliers = np.abs(best_a * x + best_b - y) < thresh
+        if best_inliers.sum() < 2:
+            best_inliers = np.ones(n, dtype=bool)
+    A = np.stack([x[best_inliers], np.ones(int(best_inliers.sum()))], axis=1)
+    sol, *_ = np.linalg.lstsq(A, y[best_inliers], rcond=None)
     return float(sol[0]), float(sol[1])
 
 
 def align_and_convert_to_depth(pred_disp: np.ndarray, gt_depth: np.ndarray, valid_all: np.ndarray,
-                                max_depth: float = MAX_DEPTH_M) -> tuple[np.ndarray, float, float]:
-    a, b = align_least_squares(pred_disp, gt_depth, valid_all)
+                                max_depth: float = MAX_DEPTH_M, seed: int = 0) -> tuple[np.ndarray, float, float]:
+    a, b = align_least_squares(pred_disp, gt_depth, valid_all, seed=seed)
     aligned_disp = a * pred_disp + b
     depth_pred = np.zeros_like(pred_disp, dtype=np.float32)
     pos = aligned_disp > 1e-6
@@ -211,7 +266,7 @@ def _eval_dataset(exp_name: str, dataset: str, split: str, model, processor, dev
             for s in instance_stats:
                 planefit_stats_rows.append({"sample_id": sid, **s})
 
-        depth_pred, a, b = align_and_convert_to_depth(pred_disp, gt_depth, valid_all)
+        depth_pred, a, b = align_and_convert_to_depth(pred_disp, gt_depth, valid_all, seed=_sid_seed(seed, sid))
         if post_align_fn is not None:
             depth_pred, instance_stats = post_align_fn(depth_pred, mirror_mask, instance_ids, gt_depth,
                                                          valid_all, _sid_seed(seed, sid))

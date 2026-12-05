@@ -116,36 +116,73 @@ def _pick_mirror3d_test_samples(n: int) -> list[str]:
     return [r["sample_id"] for r in rows[:n]]
 
 
-def fig_teaser(best_exp: str = "e1p"):
-    """1. Teaser: 3 test images x (rgb, DAv2 zero-shot, a trained mask-free model). `best_exp`
-    defaults to E1p, the label type this project is actually about -- not a claim that any
-    trained variant is confirmed better (see README Results: none clearly is)."""
-    sids = _pick_mirror3d_test_samples(3)
-    fig, axes = plt.subplots(3, len(sids), figsize=(3.2 * len(sids), 9.6), constrained_layout=True)
+def _pick_b1_helps_samples(n: int) -> list[str]:
+    """Picks the n NYU test images where B1 (oracle color-fill, the one confirmed result in this
+    project) improves mirror AbsRel over B0 the most -- deliberately selected BY OUTCOME, unlike
+    `_pick_mirror3d_test_samples`, because this figure's whole point is to show what the one
+    thing that works looks like; the caption says so. Excludes
+    `mirrordepth.analysis.NYU_RATIO_LT_0_3_EXCLUDE` (results/phase9c_gt_audit.md's flagged
+    likely-annotation-error images): an experiment-auditor review found the raw top-ranked images
+    overlapped heavily with that set, so the figure's dramatic numbers were partly a near-zero-GT
+    denominator artifact rather than illustrating the mirror-reflection story honestly."""
+    from mirrordepth import analysis as A
+    b0 = {r["sample_id"]: r for r in load_metrics_per_image("B0") if r["dataset"] == "mirror3d_nyu" and r["split"] == "test"}
+    b1 = {r["sample_id"]: r for r in load_metrics_per_image("B1") if r["dataset"] == "mirror3d_nyu" and r["split"] == "test"}
+    deltas = []
+    for sid, r0 in b0.items():
+        if sid in A.NYU_RATIO_LT_0_3_EXCLUDE:
+            continue
+        r1 = b1.get(sid)
+        if r1 is None or r0["AbsRel_mirror"] in ("", "nan") or r1["AbsRel_mirror"] in ("", "nan"):
+            continue
+        deltas.append((sid, float(r0["AbsRel_mirror"]) - float(r1["AbsRel_mirror"])))
+    deltas.sort(key=lambda t: -t[1])
+    return [sid for sid, _ in deltas[:n]]
+
+
+def fig_teaser(best_exp: str = "e1p", n: int = 3):
+    """1. Teaser: n test images x (rgb, ground truth, B0, B1, best_exp), one color scale shared
+    across GT/B0/B1/best_exp per image (column) so methods are directly comparable on the same
+    image. Images are picked where B1 -- the one bootstrap-confirmed result in this project --
+    visibly helps most; the caption says so, since that's a selection by outcome."""
+    sids = _pick_b1_helps_samples(n)
+    row_specs = [("B0", "DAv2 zero-shot"), ("B1", "oracle color-fill (B1)"),
+                 (best_exp, f"fine-tuned ({best_exp.upper()})")]
+    fig, axes = plt.subplots(2 + len(row_specs), len(sids), figsize=(3.2 * len(sids), 3.2 * (2 + len(row_specs))),
+                              constrained_layout=True)
 
     for col, sid in enumerate(sids):
         rgb = _load_rgb("mirror3d_nyu", "test", sid)
         mask = _load_mask("mirror3d_nyu", "test", sid)
+        gt = _load_gt_depth("mirror3d_nyu", "test", sid)
+        preds = {exp: _load_pred_depth(exp, "mirror3d_nyu", sid) for exp, _ in row_specs}
+        valid_vals = np.concatenate([gt[gt > 0]] + [p[gt > 0] for p in preds.values()])
+        vmin, vmax = float(valid_vals.min()), float(valid_vals.max())
+
         axes[0, col].imshow(rgb)
         _contour_mask(axes[0, col], mask)
         axes[0, col].set_title(sid, fontsize=FONT_SIZE)
 
-    for row, (exp, label) in enumerate([("B0", "DAv2 zero-shot"), (best_exp, f"fine-tuned ({best_exp.upper()})")], start=1):
-        preds = [_load_pred_depth(exp, "mirror3d_nyu", sid) for sid in sids]
-        vmin = min(p.min() for p in preds)
-        vmax = max(p.max() for p in preds)
-        for col, (sid, pred) in enumerate(zip(sids, preds)):
-            im = axes[row, col].imshow(pred, cmap=DEPTH_CMAP, vmin=vmin, vmax=vmax)
-            _contour_mask(axes[row, col], _load_mask("mirror3d_nyu", "test", sid))
+        im = axes[1, col].imshow(gt, cmap=DEPTH_CMAP, vmin=vmin, vmax=vmax)
+        _contour_mask(axes[1, col], mask)
+        if col == 0:
+            axes[1, col].set_ylabel("ground truth", fontsize=FONT_SIZE)
+
+        for row, (exp, label) in enumerate(row_specs, start=2):
+            im = axes[row, col].imshow(preds[exp], cmap=DEPTH_CMAP, vmin=vmin, vmax=vmax)
+            _contour_mask(axes[row, col], mask)
             if col == 0:
                 axes[row, col].set_ylabel(label, fontsize=FONT_SIZE)
-        fig.colorbar(im, ax=axes[row, :].tolist(), shrink=0.7, label="depth (m)", pad=0.01)
+        # One colorbar per column (all 4 depth rows share vmin/vmax); attached to a single axis
+        # rather than spanning axes[1:, col] -- spanning non-contiguous-looking multi-row axes
+        # under constrained_layout was inserting large, uneven vertical gaps between rows.
+        fig.colorbar(im, ax=axes[-1, col], shrink=0.9, label="depth (m)", pad=0.01)
 
     for ax in axes.flat:
         ax.set_xticks([])
         ax.set_yticks([])
-    fig.suptitle("Zero-shot depth is fooled by the mirror's reflection -- the idea this project "
-                 "tests, not a confirmed fix (see Results)")
+    fig.suptitle(f"The {len(sids)} NYU test images where B1 (oracle color-fill) helps most over "
+                 "zero-shot, picked by that outcome -- not a random or typical sample")
     _save(fig, "teaser")
     return fig
 
@@ -311,9 +348,10 @@ def fig_birdseye(best_exp: str = "e1p", n: int = 2):
         xs = np.arange(w)[None, :].repeat(h, axis=0)
 
         for col, exp in enumerate(["B0", best_exp]):
-            pred = _load_pred_depth(exp, "mirror3d_nyu", sid)
-            from mirrordepth.evaluate import align_and_convert_to_depth
-            depth, _, _ = align_and_convert_to_depth(pred.astype(np.float64), gt.astype(np.float64), valid_all)
+            # _load_pred_depth already returns the saved, final aligned-and-clipped metric depth
+            # (see _eval_dataset) -- re-running align_and_convert_to_depth on it would wrongly
+            # treat already-aligned depth as raw disparity and refit a second, spurious scale/shift.
+            depth = _load_pred_depth(exp, "mirror3d_nyu", sid).astype(np.float64)
             ax = axes[row, col]
             sel = valid_all & ~mask
             ax.scatter((xs[sel] - cx), depth[sel], s=1, c="#bbbbbb", alpha=0.3, label="non-mirror")
@@ -323,7 +361,7 @@ def fig_birdseye(best_exp: str = "e1p", n: int = 2):
             ax.invert_yaxis()
             ax.set_xlabel("x (px, centered)")
             ax.set_ylabel("depth (m)")
-            ax.set_title(f"{sid}: {exp}", fontsize=FONT_SIZE)
+            ax.set_title(f"{sid}: {exp.upper()}", fontsize=FONT_SIZE)
             if row == 0 and col == 0:
                 ax.legend(fontsize=FONT_SIZE - 2, markerscale=4)
 
@@ -528,8 +566,10 @@ def fig_phase9b_absrel_distribution(datasets: list[tuple[str, str]] = (("mirror3
 def fig_failures(best_exp: str = "e1p", n: int = 3):
     """11. Failure cases: the n test images where best_exp improved least or got worse, same
     layout as fig_qualitative, with a one-line note under each."""
-    b0_rows = {r["sample_id"]: r for r in load_metrics_per_image("B0") if r["dataset"] == "mirror3d_nyu"}
-    best_rows = {r["sample_id"]: r for r in load_metrics_per_image(best_exp) if r["dataset"] == "mirror3d_nyu"}
+    b0_rows = {r["sample_id"]: r for r in load_metrics_per_image("B0")
+               if r["dataset"] == "mirror3d_nyu" and r["split"] == "test"}
+    best_rows = {r["sample_id"]: r for r in load_metrics_per_image(best_exp)
+                 if r["dataset"] == "mirror3d_nyu" and r["split"] == "test"}
 
     deltas = []
     for sid, r in best_rows.items():

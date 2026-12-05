@@ -1,5 +1,16 @@
 # Mirror-aware monocular depth
 
+**TL;DR.** The question: can a model trained offline on mirror masks match the "give it the mask
+at test time" fix, without needing a mask (or a segmentation model) at inference?
+- **Confirmed:** yes, with a mask at test time — the simple oracle (B1) cuts mirror-region AbsRel
+  by a bootstrap-confirmed 47% on Booster and 38% on Mirror3D-NYU.
+- **Not confirmed:** no, not yet without one — mask-free fine-tuning (E1c/E1p/E2) shows no
+  reliable gain over zero-shot DAv2 at this data scale (57 training images); almost every 95% CI
+  vs. zero-shot includes 0.
+- **A caveat that affects every NYU number above:** Mirror3D-NYU's own ground-truth depth has a
+  documented annotation problem on ~10% of its images that inflates every method's reported NYU
+  score by a similar amount — see Results.
+
 Monocular depth models are reliably fooled by mirrors: a mirror is a flat surface, but a depth
 model sees the reflection in it and predicts depth as if it were looking *through* the mirror into
 the room beyond. Our [CS 543](legacy/) project (with Yuqi Wen) fixed this with a two-step pipeline:
@@ -18,9 +29,12 @@ value, are both solid results in their own right.
 had barely trained (under 200 optimizer steps on 57 images; two of four variants' "best" checkpoint
 was literally step 0, i.e. untouched zero-shot DAv2); the color-fill pseudo-label systematically
 mis-estimates *large* mirrors — exactly what Mirror3D-NYU's wall mirrors are — because a big
-flat-colored region reads as a big close object; and `data.py` likely read the wrong depth field
-from NYUv2's `.mat` file relative to what Mirror3D's corrections are defined against. This version
-verified and audited the ground truth (Phases 7, 9c), replaced color-fill labels with **plane-fit**
+flat-colored region reads as a big close object; and `data.py`'s choice of depth field needed
+checking against Mirror3D's own scripts, since the review wasn't sure it matched what Mirror3D's
+corrections are defined against. **Phase 7 found `data.py` was already correct** (re-confirmed
+independently in Phase 9c's ground-truth audit: our processed depth is bit-for-bit identical to
+Mirror3D's own correction formula). This version verified and audited the ground truth (Phases 7,
+9c), replaced color-fill labels with **plane-fit**
 labels for the primary pseudo-label method (Phase 8), rewrote training around a fixed step budget
 with a learning-sanity test (Phase 9), and reran everything with 3 seeds and bootstrap confidence
 intervals (Phase 9b) instead of a single number. v1's numbers are not reported below (only kept,
@@ -64,26 +78,33 @@ the trained student runs, on the unmodified image.
 
 ![Teaser](results/figures/teaser.png)
 
+*Reading this figure: the B1 row is the one with a confirmed, bootstrap-backed fix. The bottom
+row (a trained, mask-free model) is included for comparison, not because it reliably repeats
+B1's correction — on these specific images it mostly doesn't (see Results below for why).*
+
 ## Results
 
-**Booster is the primary benchmark** (38 scenes, mirrors *and* transparent glass — see
-Limitations); Mirror3D-NYU is reported second because, as explained below, its mirror-region
-ground truth has a documented, non-trivial failure mode on ~13% of its test images. Every row
-below is a **seed mean over 3 seeds** for the trained experiments (E1c/E1p/E2) and a single
-deterministic run for the baselines; mirror AbsRel is aligned to ground truth in disparity space
-(least squares over the whole image, so the mirror can't cheat). Full metrics, per-dataset
-95%-paired-bootstrap CIs vs. B0, and seed stds are in
+**Booster is the primary benchmark** (38 scenes total, mirrors *and* transparent glass — see
+Limitations; only **24 of the 38** contain any mirror/glass pixels at all, so mirror-region
+metrics below are averaged over those 24 — the other 14 have mirror_pixel_fraction=0 and
+correctly contribute nothing to a mirror-only average). Mirror3D-NYU is reported second because,
+as explained below, its mirror-region ground truth has a documented, non-trivial failure mode on
+~13% of its test images. Every row below is a **seed mean over 3 seeds** for the trained
+experiments (E1c/E1p/E2) and a single deterministic run for the baselines; mirror AbsRel is
+aligned to ground truth in disparity space (RANSAC over the whole image, so the mirror can't
+cheat and a single misbehaving region can't dominate the fit either — see Limitations). Full
+metrics, per-dataset 95%-paired-bootstrap CIs vs. B0, and seed stds are in
 [`results/main_table.csv`](results/main_table.csv) / [`.md`](results/main_table.md).
 
 | Method | mask at test time? | Booster mirror AbsRel ↓ | Mirror3D-NYU mirror AbsRel ↓ |
 |---|---|---|---|
-| B0 — DAv2 zero-shot | no | 0.070 | 1.050 |
-| B1 — oracle, color-fill | **yes** | **0.036** | **0.713** |
-| B1p — oracle, plane-fit | **yes** | 0.053 | 1.046 |
-| B1gt — oracle, plane fit to GT ring depth | **yes** | 0.074 | 1.267 |
-| E1c — fine-tuned, color-fill labels | no | 0.069 ± 0.004 | 1.012 ± 0.006 |
-| E1p — fine-tuned, plane-fit labels | no | 0.070 ± 0.002 | 1.059 ± 0.002 |
-| E2 — fine-tuned, real ground-truth depth | no | 0.102 ± 0.006 | 1.016 ± 0.008 |
+| B0 — DAv2 zero-shot | no | 0.079 | 1.475 |
+| B1 — oracle, color-fill | **yes** | **0.042** | **0.914** |
+| B1p — oracle, plane-fit | **yes** | 0.061 | 1.469 |
+| B1gt — oracle, plane fit to GT ring depth | **yes** | 0.079 | 1.430 |
+| E1c — fine-tuned, color-fill labels | no | 0.066 ± 0.003 | 1.410 ± 0.010 |
+| E1p — fine-tuned, plane-fit labels | no | 0.068 ± 0.002 | 1.484 ± 0.007 |
+| E2 — fine-tuned, real ground-truth depth | no | 0.117 ± 0.005 | 1.481 ± 0.028 |
 
 ![Main results](results/figures/main_results.png)
 ![Trade-off](results/figures/tradeoff.png)
@@ -91,7 +112,7 @@ deterministic run for the baselines; mirror AbsRel is aligned to ground truth in
 
 **What actually helps, confirmed:** giving the model a ground-truth mirror mask at test time and
 filling it with the color-fill oracle (B1) — no fine-tuning at all — cuts mirror AbsRel by a
-bootstrap-confirmed 48% on Booster (0.070→0.036) and 32% on Mirror3D-NYU (1.050→0.713); both
+bootstrap-confirmed 47% on Booster (0.079→0.042) and 38% on Mirror3D-NYU (1.475→0.914); both
 95% paired-bootstrap CIs vs. B0 exclude 0. This is the one result in the whole table with a clean
 answer.
 
@@ -99,22 +120,29 @@ answer.
 specifically to fix color-fill's known flaw on large mirrors (a big flat-colored region reads as a
 big close object), but it does not show a confirmed improvement over B0 on either benchmark — it's
 statistically indistinguishable from zero-shot on NYU, and its apparent 23% improvement on Booster
-is a point estimate only (95% CI = [-0.042, +0.003], includes 0): of 24 Booster scenes, 4 improved
+is a point estimate only (95% CI = [-0.054, +0.008], includes 0): of 24 Booster scenes, 4 improved
 (one of them, a bedroom, alone accounts for most of the net improvement), 15 are identical to B0
 (the fit was judged unreliable and fell back to zero-shot), and **5 are measurably worse** — the
 -23% mean is a tug-of-war between a few wins and a few losses, not a broad effect. B1gt (same ring geometry as B1p, but the plane is
 fit to ground-truth ring depth instead of the teacher's disparity, to isolate the idea from the
-teacher's own error) does *worse* than both — see the NYU ground-truth note below for why.
+teacher's own error) lands within statistical noise of B0 on both datasets too (see
+`results/phase9c_gt_audit.md` for a direct correction of an earlier, mistaken version of this
+finding).
 
 **The core mask-free idea doesn't work at this data scale.** Fine-tuning DAv2 end-to-end — on
-plane-fit labels (E1p), color-fill labels (E1c), or real ground-truth depth (E2) — shows no
-reliable gain over zero-shot: every seed-mean's 95% CI vs. B0 on Booster includes 0, and E2 is
-actually *clearly worse* on Booster (CI excludes 0 on the wrong side), consistent with overfitting
-57 NYU training images. On NYU, E1c's CI does exclude 0 (a 4% improvement), but that number
-inherits the same ground-truth problems discussed below, and E1p — the label type this project is
-actually about — doesn't move clearly either direction. This was the explicit gate for adding more
-training data (PMD/MSD, PLAN.md Phase 10: "only start if E1p moved clearly away from B0"); it
-wasn't met, so Phase 10 and the ablations that depend on it (Phase 11) were not run.
+plane-fit labels (E1p), color-fill labels (E1c), or real ground-truth depth (E2) — shows essentially
+no reliable gain over zero-shot. On Mirror3D-NYU, none of the three CIs vs. B0 exclude 0. On
+Booster, E2's point estimate is worse than B0 by about 40-48% (depending on exactly how it's
+averaged), consistent with overfitting 57 NYU training images, but its 95% CI includes 0
+([-0.010, +0.091]) so we can't call that *confirmed* worse, only "not better, and probably not
+better"; E1c isn't clearly different from B0 either way; **E1p shows a real but tiny confirmed
+improvement** (-1.7%, 95% CI [-0.028, -0.00002] — excludes 0, but only just). We don't read one
+label type clearing the bar by a hair, while the other two don't clear it at all, as "plane-fit
+labels work" — it's the kind of result that could easily flip with a
+different seed or a slightly larger eval set. This was the explicit gate for adding more training
+data (PMD/MSD, PLAN.md Phase 10: "only start if E1p moved clearly away from B0"); a marginal CI on
+one dataset isn't "moved clearly away from B0" by that bar, so Phase 10 and the ablations that
+depend on it (Phase 11) were not run.
 
 **Why the Mirror3D-NYU numbers specifically can't be taken at face value.** We audited the dataset's
 own ground-truth depth correction (`results/phase9c_gt_audit.md`) after noticing the worst-AbsRel
@@ -123,13 +151,28 @@ correction formula — this isn't a bug in this project's data processing — bu
 val+test images have a mask/ring depth ratio below 0.3** (the mirror interior reads 3-10x shallower
 than the wall immediately around it), most consistent with an error in Mirror3D's upstream
 mirror-plane annotation for those specific scenes. Removing just those 7 images moves every
-method's NYU mirror AbsRel by about -24%, uniformly (B0 1.050→0.794, B1p 1.046→0.793, E1p
-1.059→0.804 — full table in
+method's NYU mirror AbsRel down substantially and fairly uniformly (B0 1.475→1.030, B1p 1.469→1.025,
+E1p 1.484→1.044 — full table in
 [`results/main_table_nyu_excl7.csv`](results/main_table_nyu_excl7.csv)), i.e. a large chunk of
 every NYU number is driven by a small, specific, identifiable annotation problem rather than by
 how any method actually performs on the other 48 images. Combined with AbsRel's instability at
 near-zero ground-truth depths (also documented there), this is why we don't treat Mirror3D-NYU as
 the primary benchmark.
+
+**A methodology note that moved every number in this table.** The per-image depth alignment
+(predicted disparity → metric depth) used to be a plain least-squares fit over the whole image.
+On NYU test images with an unusually large mirror (29-37% of the frame), that fit broke down —
+the mirror's own disparity values, being a large and differently-distributed block of pixels,
+could pull the fit to a near-zero or even sign-flipped scale, producing a visually constant or
+inverted zero-shot depth map (see the teaser above) and an implausibly good *non-mirror* AbsRel
+along with it. We switched to a RANSAC fit (2-point minimal sample, refit by least squares on the
+inlier set) that recovers the fit the non-mirror majority of each image actually supports, while
+still fitting over the whole image blind to the mirror mask (so the mirror still "can't cheat").
+This made every method's reported mirror AbsRel *worse* on average (the old alignment's errors
+partly canceled against the mirror prediction's own errors) and every non-mirror AbsRel
+*substantially better* (NYU non-mirror AbsRel: 0.13 → 0.07, now in line with DAv2's published
+zero-shot numbers on ordinary indoor scenes) — i.e. the fix makes the "zero-shot is fooled by the
+mirror" story *more* visible, not less. See `mirrordepth/evaluate.py`'s `align_least_squares`.
 
 ![Qualitative comparison](results/figures/qualitative.png)
 ![Top-down point cloud](results/figures/birdseye.png)
@@ -184,10 +227,13 @@ already matches that config's hash (`--force <stage>` to redo one anyway).
 
 ## Limitations
 
-- **The core mask-free idea doesn't clearly work at this data scale.** See Results above: none of
-  E1c/E1p/E2's 95% CIs vs. B0 on Booster exclude 0 in the helpful direction, and E2 is clearly
-  *worse* on Booster. Phase 10 (more pseudo-labeled training data from PMD/MSD) was gated on E1p
-  moving clearly away from B0 and never started, because that gate wasn't met.
+- **The core mask-free idea doesn't clearly work at this data scale.** See Results above: E2's
+  point estimate is 40-48% worse than B0 on Booster but its CI includes 0, so that's a point
+  estimate, not a confirmed effect; E1c isn't clearly different either way; and E1p's one
+  technically-significant result (Booster, -1.7%) sits right at the edge of its own confidence
+  interval — not the kind of result we'd call a validated effect. Phase 10 (more pseudo-labeled
+  training data from PMD/MSD) was gated on E1p moving clearly away from B0 and never started,
+  because a marginal CI on one of two datasets doesn't meet that bar.
 - **Mirror3D-NYU's ground truth has a specific, documented failure mode.** 7 of 68 val+test images
   have a mask/ring depth ratio below 0.3, most consistent with an error in Mirror3D's own
   mirror-plane annotation (`results/phase9c_gt_audit.md`), and AbsRel is unstable at the
@@ -196,8 +242,8 @@ already matches that config's hash (`--force <stage>` to redo one anyway).
   here.
 - **Tiny dataset.** Mirror3D's labeled NYUv2 subset is 125 images total (57 train / 13 val / 55
   test). Every number here should be read as a trend on this specific reproduction, not a precise
-  estimate — this is also almost certainly *why* the mask-free idea doesn't show a reliable gain,
-  not evidence the idea is wrong in general.
+  estimate — this may be *why* the mask-free idea doesn't show a reliable gain, not evidence the
+  idea is wrong in general.
 - **B2 (the original legacy SAM pipeline) isn't run.** `legacy/main.py` (unchanged, per the plan)
   has a SAM3 text prompt hardcoded to `"wet portion or waterfront on the cement cube surface"` from
   an unrelated earlier experiment, not mirrors — running it as-is wouldn't segment mirrors at all.

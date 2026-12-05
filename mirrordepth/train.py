@@ -200,7 +200,7 @@ def _validate(cfg: Config, model, val_rows: list[dict], processor, device, teach
     (608x456) crops the mirror mask out of frame entirely. Checkpoint selection must use the
     same metric that gets reported, or "best" doesn't mean what it claims to (caught by a
     subagent audit: the two disagreed by ~0.25-0.3 absolute AbsRel here)."""
-    from mirrordepth.evaluate import align_and_convert_to_depth, compute_metrics
+    from mirrordepth.evaluate import align_and_convert_to_depth, compute_metrics, _sid_seed
     from mirrordepth.models import infer_disparity
 
     model.eval()
@@ -226,7 +226,7 @@ def _validate(cfg: Config, model, val_rows: list[dict], processor, device, teach
             teacher_diffs.append((pred_disp_t.float() - teacher_disp_t.float()).abs().mean().item())
         pred_disp = pred_disp_t.numpy().astype(np.float64)
 
-        depth_pred, _, _ = align_and_convert_to_depth(pred_disp, gt_depth, valid)
+        depth_pred, _, _ = align_and_convert_to_depth(pred_disp, gt_depth, valid, seed=_sid_seed(cfg.seed, sid))
         m_mirror = compute_metrics(depth_pred, gt_depth, valid & mask)
         m_non = compute_metrics(depth_pred, gt_depth, valid & ~mask)
         if m_mirror["n_valid"] > 0:
