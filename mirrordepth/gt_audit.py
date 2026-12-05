@@ -118,10 +118,16 @@ def audit_worst_images(worst: list[tuple[str, str]]) -> dict:
 
             delta_signed = np.where(delta_mm.astype(np.int32) >= 32768,
                                      delta_mm.astype(np.int32) - 65536, delta_mm.astype(np.int32))
-            # Diff on the TRUE (non-wrapped) signed sum through the SAME validity filter
-            # data.py applies, so "official" and "ours" mean the same thing where they differ.
-            true_sum_mm = raw_mm.astype(np.int32) + delta_signed
-            official_m = np.where((true_sum_mm < 100) | (true_sum_mm > 20000), 0.0, true_sum_mm / 1000.0)
+            # The LITERAL thing gen_refinedD_from_delta.py writes to disk: a wrapped uint16
+            # PNG, no mask gating, no signed decoding (a downstream reader of that PNG has no
+            # way to know delta was two's-complement signed -- it just sees a final uint16 mm
+            # value). Apply data.py's own min/max-depth sanity filter directly to THAT value,
+            # which is what any reasonable consumer of the official PNG would also have to do
+            # (a true-negative sum wraps to an implausible ~61-65m value, caught by >20000mm
+            # either way).
+            official_wrapped_mm = _official_refined_mm(raw_mm, delta_mm).astype(np.int32)
+            official_m = np.where((official_wrapped_mm < 100) | (official_wrapped_mm > 20000),
+                                   0.0, official_wrapped_mm / 1000.0)
             diff_m = official_m - our_depth_m.astype(np.float64)
 
             ring_all = np.zeros_like(mask)
